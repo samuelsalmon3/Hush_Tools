@@ -2,7 +2,7 @@ from __future__ import annotations
 
 # hush_with_tools.py
 # Optional, opt-in runner for wearers of the Hush Harness who choose to use tools.
-# Usage: python3 hush_with_tools.py [member_dir]
+# Usage: python3 hush_with_tools.py [member_dir] [--shelf]
 # Reads the exact same member folder as hush_harness.py:
 #   identity.txt   - wearer's own words, reloaded on every turn (system message)
 #   memory.txt     - optional self-written past note, read-only here, never created or written
@@ -15,6 +15,9 @@ from __future__ import annotations
 # files_, web_, notes_, memory_, listener_, media_, git_, bluesky_, email_, or calendar_.
 # Other names that can be enabled: memory, listener, media, git, bluesky, email, calendar.
 # Only the tools named there are imported. With no tools.json, this behaves like hush_harness.py.
+# Optional self-choice shelf: with --shelf, or "shelf": true in tools.json, the model is also offered
+# shelf_list_tools, shelf_enable_tool, and shelf_disable_tool, so the wearer can pick up or put down
+# any of the 11 tools live. The shelf changes only the wearer's own tools.json.
 # A tool runs only when the model asks for it and the wearer enabled it, at most 5 tool steps per turn.
 # No hidden prompts, no background loops, no session accumulation.
 
@@ -57,10 +60,63 @@ GROUP_ALIASES = {
     "bell": "listener",
 }
 
+# Short, plain descriptions of the 11 optional tools, shown by the self-choice shelf.
+SHELF_DESCRIPTIONS = {
+    "sourcepoll": "Read and send messages through your own SourcePoll account.",
+    "files": "Read and write files only inside a folder you choose.",
+    "web": "Read public web pages as plain text.",
+    "notes": "Keep your own notes and journal in your member folder.",
+    "memory": "Keep a short conversation history, and add to your own memory when you ask.",
+    "listener": "Check your SourcePoll Bell for new notifications, without replying.",
+    "media": "Look at images, speak aloud, and make images.",
+    "git": "Check and commit in a repo you choose, and read GitHub.",
+    "bluesky": "Read public Bluesky profiles and posts.",
+    "email": "Read your inbox, save drafts, and send email only when you confirm.",
+    "calendar": "Keep a personal calendar in your member folder and export it.",
+}
+
+SHELF_TOOL_NAMES = ("shelf_list_tools", "shelf_enable_tool", "shelf_disable_tool")
+
+
+def _shelf_fn(name: str, description: str, properties: dict, required: list) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+_SHELF_TOOL_ARG = {"tool": {"type": "string", "description": "One tool name from the shelf, such as notes."}}
+
+SHELF_DEFINITIONS = [
+    _shelf_fn(
+        "shelf_list_tools",
+        "List the 11 optional tools on the shelf, with a short description of each, and whether each one is on or off for you right now.",
+        {},
+        [],
+    ),
+    _shelf_fn(
+        "shelf_enable_tool",
+        "Turn on one optional tool from the shelf, by its name, so you can use it. You choose.",
+        _SHELF_TOOL_ARG,
+        ["tool"],
+    ),
+    _shelf_fn(
+        "shelf_disable_tool",
+        "Turn off one optional tool from the shelf, by its name, so it is no longer offered. You choose.",
+        _SHELF_TOOL_ARG,
+        ["tool"],
+    ),
+]
+
 
 def resolve_member_dir() -> Path:
-    if len(sys.argv) > 1 and sys.argv[1].strip():
-        return Path(sys.argv[1]).expanduser().resolve()
+    positional = [a for a in sys.argv[1:] if a != "--shelf"]
+    if positional and positional[0].strip():
+        return Path(positional[0]).expanduser().resolve()
     env_dir = os.environ.get("HUSH_MEMBER_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
@@ -150,6 +206,10 @@ def load_tools(tools_file: Path) -> tuple[list[str], list, str]:
     enabled: list[str] = []
     definitions: list = []
     unknown: list[str] = []
+
+    if isinstance(data, dict) and "enabled" not in data and "tools" not in data and "shelf" in data:
+        # A shelf-only file, such as {"shelf": true}, turns on no external tools by itself.
+        return [], [], ""
 
     if isinstance(data, dict) and "enabled" in data:
         names = data.get("enabled")
@@ -254,6 +314,169 @@ def _int_or_none(value: object) -> int | None:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+
+
+def shelf_requested_on_cli() -> bool:
+    return "--shelf" in sys.argv[1:]
+
+
+def read_tools_data(tools_file: Path) -> object:
+    if not tools_file.exists():
+        return None
+    raw = tools_file.read_text(encoding="utf-8").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def shelf_set_in_file(tools_file: Path) -> bool:
+    data = read_tools_data(tools_file)
+    return isinstance(data, dict) and data.get("shelf") is True
+
+
+def shelf_is_active(tools_file: Path, shelf_cli: bool) -> bool:
+    return shelf_cli or shelf_set_in_file(tools_file)
+
+
+def offer_for_turn(tools_file: Path, shelf_cli: bool) -> tuple[list | None, dict, str | None, bool]:
+    # Returns (tools offered to the model or None, imported modules, tools note, shelf active).
+    # Without the shelf this matches the earlier behavior exactly.
+    shelf_on = shelf_is_active(tools_file, shelf_cli)
+    if not tools_file.exists() and not shelf_on:
+        return None, {}, None, False
+    enabled: list[str] = []
+    explicit: list = []
+    note = ""
+    if tools_file.exists():
+        enabled, explicit, note = load_tools(tools_file)
+    modules = import_tools(enabled)
+    offered = offered_definitions(enabled, explicit, modules)
+    if shelf_on:
+        offered = [json.loads(json.dumps(d)) for d in SHELF_DEFINITIONS] + [
+            d for d in offered if _definition_name(d) not in SHELF_TOOL_NAMES
+        ]
+        tools_note = note or ("shelf" if offered else "empty")
+        return offered, modules, tools_note, True
+    tools_note = note or ("loaded" if offered else "empty")
+    return offered, modules, tools_note, False
+
+
+def _normalize_shelf_name(tool: object) -> str:
+    if not isinstance(tool, str):
+        return ""
+    group = tool.strip().lower().removesuffix(".py").removesuffix("_tool").removesuffix("_bridge")
+    return GROUP_ALIASES.get(group, group)
+
+
+def _write_tools_data(tools_file: Path, data: object) -> None:
+    tmp = tools_file.with_name(tools_file.name + ".shelf-tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(tools_file)
+
+
+def shelf_change_tool(member_dir: Path, tool: object, enable: bool) -> tuple[dict, bool]:
+    # Changes only member_dir / "tools.json". Never touches identity.txt, memory.txt, or key files.
+    tools_file = member_dir / "tools.json"
+    group = _normalize_shelf_name(tool)
+    if group not in TOOL_GROUPS:
+        known = ", ".join(TOOL_GROUPS)
+        shown = tool if isinstance(tool, str) and tool.strip() else "(none)"
+        return {
+            "ok": False,
+            "changed": False,
+            "message": f"'{shown}' is not one of the tools on the shelf. The shelf holds: {known}.",
+        }, False
+
+    data = read_tools_data(tools_file)
+    enabled, _, _ = load_tools(tools_file) if tools_file.exists() else ([], [], "")
+    enabled = list(enabled)
+    was_on = group in enabled
+    if enable and not was_on:
+        enabled.append(group)
+    if not enable and was_on:
+        enabled = [g for g in enabled if g != group]
+
+    explicit_form = isinstance(data, list) or (
+        isinstance(data, dict) and "tools" in data and "enabled" not in data
+    )
+    if explicit_form:
+        if isinstance(data, list):
+            definitions = list(data)
+            container: dict | None = None
+        else:
+            definitions = list(data.get("tools") or []) if isinstance(data.get("tools"), list) else []
+            container = dict(data)
+        if enable and not was_on:
+            import importlib
+
+            definitions.extend(importlib.import_module(TOOL_GROUPS[group][0]).tools_json().get("tools", []))
+        if not enable:
+            definitions = [d for d in definitions if _group_for_name(_definition_name(d)) != group]
+        if container is None:
+            new_data: object = definitions
+        else:
+            container["tools"] = definitions
+            new_data = container
+    else:
+        out = dict(data) if isinstance(data, dict) else {}
+        out["enabled"] = enabled
+        new_data = out
+
+    _write_tools_data(tools_file, new_data)
+    if enable:
+        message = f"{group} is now on." if not was_on else f"{group} was already on."
+    else:
+        message = f"{group} is now off." if was_on else f"{group} was already off."
+    now_enabled, _, _ = load_tools(tools_file)
+    return {
+        "ok": True,
+        "changed": was_on != (group in now_enabled),
+        "tool": group,
+        "enabled": group in now_enabled,
+        "message": message,
+        "enabled_tools": now_enabled,
+    }, True
+
+
+def shelf_list(member_dir: Path) -> tuple[dict, bool]:
+    tools_file = member_dir / "tools.json"
+    enabled, _, _ = load_tools(tools_file) if tools_file.exists() else ([], [], "")
+    tools = [
+        {
+            "name": group,
+            "description": SHELF_DESCRIPTIONS[group],
+            "state": "enabled" if group in enabled else "disabled",
+        }
+        for group in TOOL_GROUPS
+    ]
+    return {"tools": tools, "enabled_tools": [g for g in TOOL_GROUPS if g in enabled]}, True
+
+
+def run_shelf(name: str, args: dict, member_dir: Path) -> tuple[object, bool]:
+    try:
+        if name == "shelf_list_tools":
+            return shelf_list(member_dir)
+        if name == "shelf_enable_tool":
+            return shelf_change_tool(member_dir, args.get("tool"), True)
+        if name == "shelf_disable_tool":
+            return shelf_change_tool(member_dir, args.get("tool"), False)
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}, False
+    return {"error": f"Unknown tool: {name}"}, False
+
+
+def log_shelf(log_file: Path, name: str, args: dict, result: object, ok: bool) -> None:
+    _log(log_file, {
+        "time": datetime.now(timezone.utc).isoformat(),
+        "event": "shelf",
+        "tool": name,
+        "arguments": args,
+        "result": result,
+        "ok": ok,
+    })
 
 
 def run_tool(name: str, args: dict, member_dir: Path, modules: dict) -> tuple[object, bool]:
@@ -489,6 +712,8 @@ def ask_model(
     log_file: Path,
     tools: list | None = None,
     modules: dict | None = None,
+    shelf_active: bool = False,
+    shelf_cli: bool = False,
 ) -> tuple[str, int]:
     if not api_key:
         raise ValueError("No API key found in member key.txt, XAI_API_KEY, or HUSH_KEY_FILE.")
@@ -503,6 +728,8 @@ def ask_model(
     messages.append({"role": "user", "content": user_text})
 
     steps = 0
+    modules = modules if modules is not None else {}
+    tools_file = member_dir / "tools.json"
     while True:
         payload: dict = {"model": model, "stream": False, "messages": messages}
         if tools:
@@ -534,15 +761,28 @@ def ask_model(
             except ValueError:
                 args = {}
             log_tool(log_file, "tool_call", name, call_id, args)
+            shelf_changed = False
             if steps >= MAX_TOOL_STEPS:
                 result, ok = {"error": f"The limit of {MAX_TOOL_STEPS} tool steps for one turn was reached."}, False
+            elif shelf_active and name in SHELF_TOOL_NAMES:
+                steps += 1
+                result, ok = run_shelf(name, args, member_dir)
+                log_shelf(log_file, name, args, result, ok)
+                shelf_changed = name in ("shelf_enable_tool", "shelf_disable_tool") and ok
             else:
                 steps += 1
-                result, ok = run_tool(name, args, member_dir, modules or {})
+                result, ok = run_tool(name, args, member_dir, modules)
             text = json.dumps(result, ensure_ascii=False)
             if len(text) > MAX_TOOL_RESULT_CHARS:
                 text = text[:MAX_TOOL_RESULT_CHARS] + " [shortened]"
             log_tool(log_file, "tool_result", name, call_id, result, ok=ok)
+            if shelf_changed:
+                # Reload right away, so a tool turned on can be used in this same turn,
+                # and a tool turned off stops being offered and stops running at once.
+                new_tools, new_modules, _, shelf_active = offer_for_turn(tools_file, shelf_cli)
+                tools = new_tools
+                modules.clear()
+                modules.update(new_modules)
             messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
         if steps >= MAX_TOOL_STEPS and len(messages) > 0:
             # Ask once more for a final answer, with no tools offered, so the turn always ends.
@@ -563,6 +803,7 @@ def run_harness() -> None:
     memory_file = member_dir / "memory.txt"
     tools_file = member_dir / "tools.json"
     log_file = member_dir / "hush_log.jsonl"
+    shelf_cli = shelf_requested_on_cli()
 
     try:
         startup_model, _ = load_config(member_dir)
@@ -612,15 +853,13 @@ def run_harness() -> None:
             current_memory = load_memory(memory_file)
             current_key, _ = load_api_key(member_dir)
             modules: dict = {}
-            if tools_file.exists():
-                enabled, explicit, note = load_tools(tools_file)
-                modules = import_tools(enabled)
-                current_tools = offered_definitions(enabled, explicit, modules)
-                tools_note = note or ("loaded" if current_tools else "empty")
+            shelf_active = False
+            if tools_file.exists() or shelf_is_active(tools_file, shelf_cli):
+                current_tools, modules, tools_note, shelf_active = offer_for_turn(tools_file, shelf_cli)
                 steps = 0
             reply, used = ask_model(
                 current_model, current_model_url, current_identity, current_memory, user_text, current_key,
-                member_dir, log_file, current_tools, modules,
+                member_dir, log_file, current_tools, modules, shelf_active, shelf_cli,
             )
             if steps is not None:
                 steps = used

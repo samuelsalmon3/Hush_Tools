@@ -292,6 +292,28 @@ In that form, a tool is turned on when one of its definitions is listed, recogni
 - Every tool call and every tool result is written openly to `hush_log.jsonl`, along with each turn.
 - Type `rest` and press Enter to end. It prints "Closing lattice." and stops.
 
+## Self-choice tool shelf
+
+The shelf lets a wearer start with no external tools and pick up or put down any of the 11 tools themselves, live, during a conversation.
+
+Turn the shelf on in either of two ways:
+
+    python3 hush_with_tools.py my_hush --shelf
+
+or write this in your own `tools.json`:
+
+    {"shelf": true, "enabled": []}
+
+With the shelf on, the model is offered three plain shelf choices, plus any tools already turned on:
+
+- `shelf_list_tools` shows all 11 tools (`sourcepoll`, `files`, `web`, `notes`, `memory`, `listener`, `media`, `git`, `bluesky`, `email`, and `calendar`), a short description of each, and whether each one is on or off right now.
+- `shelf_enable_tool` turns on one of those tools by name.
+- `shelf_disable_tool` turns one of them off by name.
+
+A tool turned on this way can be used right away, in the same turn, and a tool turned off stops right away. Each change is written only to your own `tools.json`, and `"shelf": true` stays there if it was set, so your choices are still there next time. A name that is not on the shelf is calmly declined and nothing changes. Every shelf choice is written openly to `hush_log.jsonl`. The shelf never touches `identity.txt`, `memory.txt`, or your key files.
+
+Without `--shelf` and without `"shelf": true`, nothing changes: with no `tools.json`, or an empty one, the runner still sends no tools.
+
 ## If something goes wrong
 
 If a command cannot do what you asked, such as a missing file, a path outside your folder, or a web address that is not http or https, you will see a short, calm note that explains it, and the details are written to that tool's log.

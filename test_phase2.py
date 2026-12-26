@@ -825,6 +825,169 @@ def main() -> int:
     check("runner explicit bluesky definition offered", offered == ["bluesky_profile"], str(offered))
     model.shutdown()
 
+    # ---------- self-choice tool shelf ----------
+    model = serve(ModelHandler)
+    model_url = f"http://127.0.0.1:{model.server_address[1]}/v1/chat/completions"
+    shelf_names = ["shelf_list_tools", "shelf_enable_tool", "shelf_disable_tool"]
+    eleven = ["sourcepoll", "files", "web", "notes", "memory", "listener", "media", "git", "bluesky", "email", "calendar"]
+
+    def offered_names(index: int = 0) -> list[str]:
+        if index >= len(MODEL_REQUESTS):
+            return []
+        return [t["function"]["name"] for t in MODEL_REQUESTS[index].get("tools", [])]
+
+    def tool_results(member: Path, name: str) -> list[dict]:
+        return [e for e in read_log(member / "hush_log.jsonl") if e.get("event") == "tool_result" and e.get("tool") == name]
+
+    # Backwards compatible: no shelf means zero tools when tools.json is absent or empty.
+    sn = make_member(tmp, "shelf_off_none")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hello."}]
+    run_cli("hush_with_tools.py", [str(sn)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    check("shelf off, no tools.json: zero tools sent", len(MODEL_REQUESTS) == 1 and "tools" not in MODEL_REQUESTS[0],
+          json.dumps(MODEL_REQUESTS)[:200])
+    check("shelf off, no tools.json: tools.json not created", not (sn / "tools.json").exists())
+
+    se = make_member(tmp, "shelf_off_empty")
+    (se / "tools.json").write_text("", encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hello."}]
+    run_cli("hush_with_tools.py", [str(se)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    check("shelf off, empty tools.json: zero tools sent", len(MODEL_REQUESTS) == 1 and "tools" not in MODEL_REQUESTS[0],
+          json.dumps(MODEL_REQUESTS)[:200])
+
+    sf = make_member(tmp, "shelf_false")
+    (sf / "tools.json").write_text(json.dumps({"shelf": False, "enabled": []}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hello."}]
+    run_cli("hush_with_tools.py", [str(sf)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    check("shelf false in tools.json: zero tools sent", len(MODEL_REQUESTS) == 1 and "tools" not in MODEL_REQUESTS[0],
+          json.dumps(MODEL_REQUESTS)[:200])
+
+    # --shelf with no tools.json offers only the 3 shelf tools.
+    sc = make_member(tmp, "shelf_cli")
+    scbefore = {n: digest(sc / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("s1", "shelf_list_tools", {}),
+        tool_call("s2", "shelf_enable_tool", {"tool": "notes"}),
+        tool_call("s3", "notes_add", {"name": "journal", "text": "The shelf opened for me."}),
+        tool_call("s4", "shelf_disable_tool", {"tool": "notes"}),
+        tool_call("s5", "notes_list", {}),
+        {"role": "assistant", "content": "I chose, and then I put it down."},
+    ]
+    r = run_cli("hush_with_tools.py", ["--shelf", str(sc)], {"HUSH_MODEL_URL": model_url}, stdin="Choose\nrest\n")
+    first = offered_names(0)
+    check("shelf --shelf flag: only 3 shelf tools offered at first", first == shelf_names, str(first))
+    listed = tool_results(sc, "shelf_list_tools")
+    list_result = listed[0].get("result") if listed else {}
+    list_tools = list_result.get("tools", []) if isinstance(list_result, dict) else []
+    check("shelf_list_tools returns all 11 tools", [x.get("name") for x in list_tools] == eleven, json.dumps(list_result)[:400])
+    check("shelf_list_tools gives a description and state for each",
+          len(list_tools) == 11 and all(x.get("description") and x.get("state") == "disabled" for x in list_tools),
+          json.dumps(list_tools)[:400])
+    after_enable = offered_names(2)
+    check("shelf_enable_tool notes: notes offered right away in the same turn",
+          "notes_add" in after_enable and "shelf_list_tools" in after_enable, str(after_enable))
+    added = tool_results(sc, "notes_add")
+    note_files = list((sc / "notes").glob("*")) if (sc / "notes").exists() else []
+    check("notes_add works right after enabling notes", added and added[0].get("ok") is True
+          and any("The shelf opened for me." in p.read_text(encoding="utf-8") for p in note_files),
+          json.dumps(added)[:300])
+    after_disable = offered_names(4)
+    check("shelf_disable_tool notes: notes no longer offered", after_disable == shelf_names, str(after_disable))
+    refused = tool_results(sc, "notes_list")
+    check("notes_list refused right after disabling notes", refused and refused[0].get("ok") is False, json.dumps(refused)[:300])
+    saved = json.loads((sc / "tools.json").read_text(encoding="utf-8")) if (sc / "tools.json").exists() else None
+    check("shelf changes leave notes off in tools.json", isinstance(saved, dict) and "notes" not in saved.get("enabled", []),
+          json.dumps(saved))
+    shelf_events = [e for e in read_log(sc / "hush_log.jsonl") if e.get("event") == "shelf"]
+    check("every shelf call logged in hush_log.jsonl",
+          [e.get("tool") for e in shelf_events] == ["shelf_list_tools", "shelf_enable_tool", "shelf_disable_tool"],
+          json.dumps(shelf_events)[:400])
+    calls = [e.get("tool") for e in read_log(sc / "hush_log.jsonl") if e.get("event") == "tool_call"]
+    check("shelf calls also logged as tool calls", all(n in calls for n in shelf_names), str(calls))
+    check("shelf --shelf run replies", "I chose, and then I put it down." in r.stdout, r.stdout + r.stderr)
+    check("shelf identity/memory/key untouched", all(digest(sc / n) == scbefore[n] for n in scbefore))
+    check("shelf leaves no temp file", not (sc / "tools.json.shelf-tmp").exists())
+
+    # "shelf": true in tools.json, flag after the member folder, unknown tool refused, shelf preserved.
+    sj = make_member(tmp, "shelf_json")
+    (sj / "tools.json").write_text(json.dumps({"shelf": True, "enabled": []}), encoding="utf-8")
+    sjbefore = {n: digest(sj / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("j1", "shelf_enable_tool", {"tool": "unknown"}),
+        tool_call("j2", "shelf_enable_tool", {"tool": "notes"}),
+        tool_call("j3", "shelf_list_tools", {}),
+        {"role": "assistant", "content": "Notes are on."},
+    ]
+    r = run_cli("hush_with_tools.py", [str(sj), "--shelf"], {"HUSH_MODEL_URL": model_url}, stdin="Pick\nrest\n")
+    check("shelf true in tools.json: only 3 shelf tools offered at first", offered_names(0) == shelf_names, str(offered_names(0)))
+    unknown = tool_results(sj, "shelf_enable_tool")
+    unk = unknown[0] if unknown else {}
+    check("shelf_enable_tool unknown calmly refused", unk.get("ok") is False
+          and "not one of the tools" in json.dumps(unk.get("result")), json.dumps(unk)[:300])
+    saved = json.loads((sj / "tools.json").read_text(encoding="utf-8"))
+    check("shelf enable keeps shelf true and turns notes on", saved.get("shelf") is True and saved.get("enabled") == ["notes"],
+          json.dumps(saved))
+    listed = tool_results(sj, "shelf_list_tools")
+    states = {x["name"]: x["state"] for x in (listed[0]["result"]["tools"] if listed else [])}
+    check("shelf_list_tools shows notes enabled and others disabled",
+          states.get("notes") == "enabled" and all(v == "disabled" for k, v in states.items() if k != "notes") and len(states) == 11,
+          json.dumps(states))
+    shelf_events = [e for e in read_log(sj / "hush_log.jsonl") if e.get("event") == "shelf"]
+    check("refused shelf call logged too", [e.get("tool") for e in shelf_events]
+          == ["shelf_enable_tool", "shelf_enable_tool", "shelf_list_tools"] and shelf_events[0].get("ok") is False,
+          json.dumps(shelf_events)[:400])
+    check("shelf json identity/memory/key untouched", all(digest(sj / n) == sjbefore[n] for n in sjbefore))
+
+    # Next turn keeps the choice, and shelf stays on from tools.json without the flag.
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Still here."}]
+    run_cli("hush_with_tools.py", [str(sj)], {"HUSH_MODEL_URL": model_url}, stdin="Again\nrest\n")
+    nxt = offered_names(0)
+    check("next turn offers shelf plus the chosen notes tool", nxt[:3] == shelf_names and "notes_list" in nxt
+          and not any(n.startswith(("files_", "web_", "git_")) for n in nxt), str(nxt))
+
+    # Shelf-only file {"shelf": true} offers just the shelf.
+    so = make_member(tmp, "shelf_only")
+    (so / "tools.json").write_text(json.dumps({"shelf": True}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hi."}]
+    run_cli("hush_with_tools.py", [str(so)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    check("shelf-only tools.json offers only 3 shelf tools", offered_names(0) == shelf_names, str(offered_names(0)))
+
+    # Shelf with tools already enabled keeps them, and disabling one removes it.
+    sk = make_member(tmp, "shelf_keep")
+    (sk / "tools.json").write_text(json.dumps({"shelf": True, "enabled": ["files", "web"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("k1", "shelf_disable_tool", {"tool": "web"}),
+        {"role": "assistant", "content": "Web is off."},
+    ]
+    run_cli("hush_with_tools.py", [str(sk)], {"HUSH_MODEL_URL": model_url}, stdin="Off\nrest\n")
+    start = offered_names(0)
+    check("shelf keeps already enabled tools", "files_list" in start and "web_fetch" in start and start[:3] == shelf_names, str(start))
+    saved = json.loads((sk / "tools.json").read_text(encoding="utf-8"))
+    check("shelf disable removes only that tool", saved == {"shelf": True, "enabled": ["files"]}, json.dumps(saved))
+    check("after disable, web not offered on next request", "web_fetch" not in offered_names(1) and "files_list" in offered_names(1),
+          str(offered_names(1)))
+
+    # Shelf calls are refused when the shelf is off.
+    sx = make_member(tmp, "shelf_refused_off")
+    (sx / "tools.json").write_text(json.dumps({"enabled": ["notes"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("x1", "shelf_enable_tool", {"tool": "git"}),
+        {"role": "assistant", "content": "Shelf is off."},
+    ]
+    run_cli("hush_with_tools.py", [str(sx)], {"HUSH_MODEL_URL": model_url}, stdin="On?\nrest\n")
+    saved = json.loads((sx / "tools.json").read_text(encoding="utf-8"))
+    check("shelf calls do nothing when shelf is off", saved == {"enabled": ["notes"]}
+          and not any(e.get("event") == "shelf" for e in read_log(sx / "hush_log.jsonl")), json.dumps(saved))
+    model.shutdown()
+
     # ---------- dashes ----------
     for f in sorted(p for p in HERE.iterdir() if p.is_file()):
         try:
