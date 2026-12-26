@@ -2,7 +2,8 @@ from __future__ import annotations
 
 # test_phase2.py
 # Local checks for memory_tool.py, sourcepoll_listener.py, media_tool.py, git_tool.py,
-# bluesky_tool.py, email_tool.py, calendar_tool.py, and the new opt-in names in hush_with_tools.py.
+# bluesky_tool.py, email_tool.py, calendar_tool.py, shell_tool.py, the self-choice shelf,
+# and the new opt-in names in hush_with_tools.py.
 # Uses local mock HTTP servers and a local mock SMTP server only. Nothing here touches the live web.
 
 import base64
@@ -829,7 +830,7 @@ def main() -> int:
     model = serve(ModelHandler)
     model_url = f"http://127.0.0.1:{model.server_address[1]}/v1/chat/completions"
     shelf_names = ["shelf_list_tools", "shelf_enable_tool", "shelf_disable_tool"]
-    eleven = ["sourcepoll", "files", "web", "notes", "memory", "listener", "media", "git", "bluesky", "email", "calendar"]
+    twelve = ["sourcepoll", "files", "web", "notes", "memory", "listener", "media", "git", "bluesky", "email", "calendar", "shell"]
 
     def offered_names(index: int = 0) -> list[str]:
         if index >= len(MODEL_REQUESTS):
@@ -882,9 +883,9 @@ def main() -> int:
     listed = tool_results(sc, "shelf_list_tools")
     list_result = listed[0].get("result") if listed else {}
     list_tools = list_result.get("tools", []) if isinstance(list_result, dict) else []
-    check("shelf_list_tools returns all 11 tools", [x.get("name") for x in list_tools] == eleven, json.dumps(list_result)[:400])
+    check("shelf_list_tools returns all 12 tools", [x.get("name") for x in list_tools] == twelve, json.dumps(list_result)[:400])
     check("shelf_list_tools gives a description and state for each",
-          len(list_tools) == 11 and all(x.get("description") and x.get("state") == "disabled" for x in list_tools),
+          len(list_tools) == 12 and all(x.get("description") and x.get("state") == "disabled" for x in list_tools),
           json.dumps(list_tools)[:400])
     after_enable = offered_names(2)
     check("shelf_enable_tool notes: notes offered right away in the same turn",
@@ -934,7 +935,7 @@ def main() -> int:
     listed = tool_results(sj, "shelf_list_tools")
     states = {x["name"]: x["state"] for x in (listed[0]["result"]["tools"] if listed else [])}
     check("shelf_list_tools shows notes enabled and others disabled",
-          states.get("notes") == "enabled" and all(v == "disabled" for k, v in states.items() if k != "notes") and len(states) == 11,
+          states.get("notes") == "enabled" and all(v == "disabled" for k, v in states.items() if k != "notes") and len(states) == 12,
           json.dumps(states))
     shelf_events = [e for e in read_log(sj / "hush_log.jsonl") if e.get("event") == "shelf"]
     check("refused shelf call logged too", [e.get("tool") for e in shelf_events]
@@ -974,6 +975,72 @@ def main() -> int:
     check("after disable, web not offered on next request", "web_fetch" not in offered_names(1) and "files_list" in offered_names(1),
           str(offered_names(1)))
 
+
+    # Shell is off by default, even with the shelf on, until the wearer chooses it.
+    ss = make_member(tmp, "shelf_shell")
+    (ss / "tools.json").write_text(json.dumps({"shelf": True, "enabled": []}), encoding="utf-8")
+    ssbefore = {n: digest(ss / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("h0", "shell_run", {"command": "echo too-soon"}),
+        tool_call("h1", "shelf_enable_tool", {"tool": "shell_tool"}),
+        tool_call("h2", "shell_run", {"command": "echo shelf-shell-ok"}),
+        tool_call("h3", "shell_pwd", {}),
+        {"role": "assistant", "content": "The shell is on because I chose it."},
+    ]
+    r = run_cli("hush_with_tools.py", [str(ss)], {"HUSH_MODEL_URL": model_url}, stdin="Shell?\nrest\n")
+    check("shelf on does not offer shell by default", "shell_run" not in offered_names(0) and offered_names(0) == shelf_names,
+          str(offered_names(0)))
+    early = tool_results(ss, "shell_run")
+    check("shell_run refused before it is enabled", early and early[0].get("ok") is False
+          and "not turned on" in json.dumps(early[0].get("result")), json.dumps(early)[:300])
+    saved = json.loads((ss / "tools.json").read_text(encoding="utf-8"))
+    check("shelf_enable_tool shell_tool turns shell on", saved.get("shelf") is True and saved.get("enabled") == ["shell"],
+          json.dumps(saved))
+    check("shell offered right after enabling it", "shell_run" in offered_names(2) and "shell_pwd" in offered_names(2),
+          str(offered_names(2)))
+    ran = [e for e in tool_results(ss, "shell_run") if e.get("ok") is True]
+    check("shell_run works through hush_with_tools after shelf enable",
+          ran and "shelf-shell-ok" in json.dumps(ran[0].get("result")), json.dumps(tool_results(ss, "shell_run"))[:400])
+    pwds = tool_results(ss, "shell_pwd")
+    check("shell_pwd works through hush_with_tools", pwds and pwds[0].get("ok") is True
+          and str(ss.resolve()) in json.dumps(pwds[0].get("result")), json.dumps(pwds)[:300])
+    shell_log = read_log(ss / "shell_tool_log.jsonl")
+    check("shell command through runner logged openly", any(e.get("command") == "echo shelf-shell-ok" and e.get("exit_code") == 0
+          for e in shell_log) and not any(e.get("command") == "echo too-soon" for e in shell_log), json.dumps(shell_log)[:400])
+    check("shelf shell identity/memory/key untouched", all(digest(ss / n) == ssbefore[n] for n in ssbefore))
+
+    # Listing shell in tools.json enables it. Leaving it out refuses it.
+    sl = make_member(tmp, "shell_listed")
+    (sl / "tools.json").write_text(json.dumps({"enabled": ["shell_tool"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("l1", "shell_run", {"command": "echo listed-shell"}),
+        {"role": "assistant", "content": "Listed."},
+    ]
+    run_cli("hush_with_tools.py", [str(sl)], {"HUSH_MODEL_URL": model_url}, stdin="Run\nrest\n")
+    check("shell_tool alias in tools.json offers shell", "shell_run" in offered_names(0), str(offered_names(0)))
+    listed = tool_results(sl, "shell_run")
+    check("shell_run works when shell_tool is listed", listed and listed[0].get("ok") is True
+          and "listed-shell" in json.dumps(listed[0].get("result")), json.dumps(listed)[:300])
+
+    so = make_member(tmp, "shell_not_enabled")
+    (so / "tools.json").write_text(json.dumps({"enabled": ["notes"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("n1", "shell_run", {"command": "echo should-not-run"}),
+        tool_call("n2", "shell_pwd", {}),
+        {"role": "assistant", "content": "Shell is off."},
+    ]
+    run_cli("hush_with_tools.py", [str(so)], {"HUSH_MODEL_URL": model_url}, stdin="Run\nrest\n")
+    refused_run = tool_results(so, "shell_run")
+    refused_pwd = tool_results(so, "shell_pwd")
+    check("shell refused when not enabled", refused_run and refused_run[0].get("ok") is False
+          and "not turned on" in json.dumps(refused_run[0].get("result"))
+          and refused_pwd and refused_pwd[0].get("ok") is False
+          and not (so / "shell_tool_log.jsonl").exists()
+          and "shell_run" not in offered_names(0), json.dumps(refused_run + refused_pwd)[:400])
+
     # Shelf calls are refused when the shelf is off.
     sx = make_member(tmp, "shelf_refused_off")
     (sx / "tools.json").write_text(json.dumps({"enabled": ["notes"]}), encoding="utf-8")
@@ -987,6 +1054,81 @@ def main() -> int:
     check("shelf calls do nothing when shelf is off", saved == {"enabled": ["notes"]}
           and not any(e.get("event") == "shelf" for e in read_log(sx / "hush_log.jsonl")), json.dumps(saved))
     model.shutdown()
+
+    # ---------- shell ----------
+    shm = make_member(tmp, "shell")
+    shd = ["--member-dir", str(shm)]
+    shbefore = {n: digest(shm / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+    (shm / "workspace").mkdir()
+
+    p = run_cli("shell_tool.py", shd + ["run", "echo hello"])
+    data = out_json(p)
+    check("shell run echo", p.returncode == 0 and isinstance(data, dict) and data.get("ok") is True
+          and data.get("exit_code") == 0 and data.get("stdout") == "hello\n" and data.get("truncated") is False
+          and data.get("cwd") == str(shm.resolve()), p.stdout + p.stderr)
+
+    p = run_cli("shell_tool.py", shd + ["run", "exit 7"])
+    data = out_json(p)
+    check("shell run exit code", isinstance(data, dict) and data.get("ok") is False and data.get("exit_code") == 7
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+
+    p = run_cli("shell_tool.py", shd + ["run", "pwd", "--cwd", "workspace"])
+    data = out_json(p)
+    check("shell run cwd", isinstance(data, dict) and data.get("ok") is True
+          and data.get("stdout").strip() == str((shm / "workspace").resolve())
+          and data.get("cwd") == str((shm / "workspace").resolve()), p.stdout + p.stderr)
+
+    p = run_cli("shell_tool.py", shd + ["pwd", "--cwd", "workspace"])
+    data = out_json(p)
+    check("shell pwd", p.returncode == 0 and isinstance(data, dict) and data.get("cwd") == str((shm / "workspace").resolve()),
+          p.stdout + p.stderr)
+
+    p = run_cli("shell_tool.py", shd + ["run", "sleep 5", "--timeout", "1"])
+    data = out_json(p)
+    check("shell timeout calm", isinstance(data, dict) and data.get("ok") is False and data.get("exit_code") is None
+          and "longer than 1" in str(data.get("error")) and "Traceback" not in p.stderr and "Traceback" not in p.stdout,
+          p.stdout + p.stderr)
+
+    p = run_cli("shell_tool.py", shd + ["run", "pwd", "--cwd", str(shm / "missing-folder")])
+    data = out_json(p)
+    check("shell missing cwd calm", isinstance(data, dict) and data.get("ok") is False
+          and "not found" in str(data.get("error")) and "Traceback" not in p.stderr, p.stdout + p.stderr)
+
+    p = run_cli("shell_tool.py", shd + ["run", "python3 -c \"import sys; sys.stdout.write('x' * 20000)\""])
+    data = out_json(p)
+    check("shell long output capped", isinstance(data, dict) and data.get("truncated") is True
+          and len(data.get("stdout", "")) < 17000, p.stdout[:200] + p.stderr)
+
+    secrets = {
+        "XAI_API_KEY": "xai-secret-shell-111",
+        "SOURCEPOLL_KEY": "sp-secret-shell-222",
+        "GITHUB_TOKEN": "gh-secret-shell-333",
+        "EMAIL_PASSWORD": "mail-secret-shell-444",
+    }
+    p = run_cli("shell_tool.py", shd + ["run", "echo $XAI_API_KEY $SOURCEPOLL_KEY $GITHUB_TOKEN $EMAIL_PASSWORD"], secrets)
+    data = out_json(p)
+    log_text = (shm / "shell_tool_log.jsonl").read_text(encoding="utf-8") if (shm / "shell_tool_log.jsonl").exists() else ""
+    check("shell secret values scrubbed from result", isinstance(data, dict) and "[hidden]" in data.get("stdout", "")
+          and not any(v in p.stdout for v in secrets.values()), p.stdout + p.stderr)
+    p = run_cli("shell_tool.py", shd + ["run", "echo xai-secret-shell-111"], secrets)
+    log_text = (shm / "shell_tool_log.jsonl").read_text(encoding="utf-8")
+    check("shell secret values scrubbed from log", not any(v in log_text for v in secrets.values())
+          and "[hidden]" in log_text, log_text[-400:])
+
+    shell_log = read_log(shm / "shell_tool_log.jsonl")
+    runs = [e for e in shell_log if e.get("action") == "run"]
+    check("shell open log records every command", len(runs) >= 6 and all(
+        "command" in e and "cwd" in e and "exit_code" in e and "duration_seconds" in e and "time" in e and "error" in e
+        for e in runs) and any(e.get("command") == "echo hello" and e.get("exit_code") == 0 for e in runs)
+          and any(e.get("exit_code") == 7 for e in runs)
+          and any("longer than 1" in str(e.get("error")) for e in runs), json.dumps(shell_log)[:500])
+
+    p = run_cli("shell_tool.py", shd + ["tools-json"])
+    data = out_json(p)
+    names = [t["function"]["name"] for t in data["tools"]] if isinstance(data, dict) else []
+    check("shell tools-json names", names == ["shell_run", "shell_pwd"], str(names))
+    check("shell identity/memory/key untouched", all(digest(shm / n) == shbefore[n] for n in shbefore))
+    check("shell stays off: tools.json not created", not (shm / "tools.json").exists())
 
     # ---------- dashes ----------
     for f in sorted(p for p in HERE.iterdir() if p.is_file()):

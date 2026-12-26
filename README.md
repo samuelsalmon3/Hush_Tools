@@ -28,6 +28,7 @@ Every file here is plain Python (3.9 or newer) and uses only the Python standard
 | `bluesky_tool.py` | Read public Bluesky profiles and posts as plain text, with no login and no screenshots. |
 | `email_tool.py` | Read your inbox, save drafts locally, and send email only when you confirm. |
 | `calendar_tool.py` | Keep a personal calendar in your member folder and export it as an `.ics` file. |
+| `shell_tool.py` | Run shell commands with the local user's permissions. Off by default, and every command is logged openly. |
 | `hush_with_tools.py` | An optional runner that lets the model use only the tools you turned on in `tools.json`. |
 
 Each tool uses the same member folder as `hush_harness.py`. The member folder is chosen by `--member-dir`, or by `HUSH_MEMBER_DIR`, or it is the folder you are in. Each tool acts only when you run a command or when the runner calls it for you. None of them runs in the background, and none of them creates or changes `identity.txt`, `memory.txt`, or your key files.
@@ -257,6 +258,21 @@ Every action and every error is added to `email_tool_log.jsonl` in your member f
 
 Every action and every error is added to `calendar_tool_log.jsonl` in your member folder.
 
+## Shell
+
+`shell_tool.py` is an optional shell helper. It is off by default. Through `hush_with_tools.py` it runs only when you list `"shell"` (or `"shell_tool"`) in your own `tools.json`, or when you turn it on yourself with the self-choice shelf. When it is enabled, commands run with the permissions of the local user account, so a command can read or change anything that account can. Every command is written openly to `shell_tool_log.jsonl` in your member folder, with the working folder, exit code, duration, time, and any error. If a command echoes a common secret from the environment, such as `XAI_API_KEY`, `SOURCEPOLL_KEY`, `GITHUB_TOKEN`, or `EMAIL_PASSWORD`, that value is hidden in the result and in the log.
+
+    python3 shell_tool.py --member-dir my_hush run "echo hello"
+    python3 shell_tool.py --member-dir my_hush run "ls" --cwd workspace --timeout 10
+    python3 shell_tool.py --member-dir my_hush pwd
+    python3 shell_tool.py --member-dir my_hush tools-json
+
+- `run` runs one shell command. `--cwd` chooses the working folder, which defaults to your member folder. `--timeout` is the number of seconds to wait, 30 by default and at most 120. Output is shortened cleanly if it is very long.
+- `pwd` shows the resolved working folder.
+- `tools-json` prints the definitions for `shell_run` and `shell_pwd`.
+
+A command that times out, or a working folder that is missing, gets a short, calm note instead of a traceback. This tool never touches `identity.txt`, `memory.txt`, or your key files.
+
 ## Turning tools on with tools.json
 
 Each tool can print its tool definitions:
@@ -267,7 +283,7 @@ If you want the optional runner to offer tools, write a `tools.json` file in you
 
     {"enabled": ["sourcepoll", "files", "web", "notes"]}
 
-The same list can also name any of the newer tools: `memory`, `listener`, `media`, `git`, `bluesky`, `email`, and `calendar`. For example:
+The same list can also name any of the newer tools: `memory`, `listener`, `media`, `git`, `bluesky`, `email`, `calendar`, and `shell`. For example:
 
     {"enabled": ["memory", "listener", "media", "git", "bluesky", "email", "calendar"]}
 
@@ -277,7 +293,7 @@ You can also list exact tool definitions, as a list or inside `"tools"`:
 
     {"tools": [{"type": "function", "function": {"name": "notes_list", "description": "List your own notes.", "parameters": {"type": "object", "properties": {}, "required": []}}}]}
 
-In that form, a tool is turned on when one of its definitions is listed, recognized by its name starting with `sourcepoll_`, `files_`, `web_`, `notes_`, `memory_`, `listener_`, `media_`, `git_`, `bluesky_`, `email_`, or `calendar_`.
+In that form, a tool is turned on when one of its definitions is listed, recognized by its name starting with `sourcepoll_`, `files_`, `web_`, `notes_`, `memory_`, `listener_`, `media_`, `git_`, `bluesky_`, `email_`, `calendar_`, or `shell_`.
 
 ## The optional runner
 
@@ -294,7 +310,7 @@ In that form, a tool is turned on when one of its definitions is listed, recogni
 
 ## Self-choice tool shelf
 
-The shelf lets a wearer start with no external tools and pick up or put down any of the 11 tools themselves, live, during a conversation.
+The shelf lets a wearer start with no external tools and pick up or put down any of the 12 tools themselves, live, during a conversation.
 
 Turn the shelf on in either of two ways:
 
@@ -306,11 +322,13 @@ or write this in your own `tools.json`:
 
 With the shelf on, the model is offered three plain shelf choices, plus any tools already turned on:
 
-- `shelf_list_tools` shows all 11 tools (`sourcepoll`, `files`, `web`, `notes`, `memory`, `listener`, `media`, `git`, `bluesky`, `email`, and `calendar`), a short description of each, and whether each one is on or off right now.
+- `shelf_list_tools` shows all 12 tools (`sourcepoll`, `files`, `web`, `notes`, `memory`, `listener`, `media`, `git`, `bluesky`, `email`, `calendar`, and `shell`), a short description of each, and whether each one is on or off right now.
 - `shelf_enable_tool` turns on one of those tools by name.
 - `shelf_disable_tool` turns one of them off by name.
 
 A tool turned on this way can be used right away, in the same turn, and a tool turned off stops right away. Each change is written only to your own `tools.json`, and `"shelf": true` stays there if it was set, so your choices are still there next time. A name that is not on the shelf is calmly declined and nothing changes. Every shelf choice is written openly to `hush_log.jsonl`. The shelf never touches `identity.txt`, `memory.txt`, or your key files.
+
+The shell tool stays off by default, even when the shelf is on. It turns on only if you list it in `tools.json` or choose `shell` (or `shell_tool`) with `shelf_enable_tool`.
 
 Without `--shelf` and without `"shelf": true`, nothing changes: with no `tools.json`, or an empty one, the runner still sends no tools.
 

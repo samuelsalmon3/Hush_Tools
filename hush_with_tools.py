@@ -12,12 +12,13 @@ from __future__ import annotations
 #   hush_log.jsonl - wearer's own open turn, tool call, and error log
 # tools.json may hold {"enabled": ["sourcepoll", "files", "web", "notes"]}, or a list of
 # tool definitions (or {"tools": [...]}) whose names start with a known tool prefix, such as sourcepoll_,
-# files_, web_, notes_, memory_, listener_, media_, git_, bluesky_, email_, or calendar_.
-# Other names that can be enabled: memory, listener, media, git, bluesky, email, calendar.
+# files_, web_, notes_, memory_, listener_, media_, git_, bluesky_, email_, calendar_, or shell_.
+# Other names that can be enabled: memory, listener, media, git, bluesky, email, calendar, shell.
+# The shell tool is off by default, and when enabled it runs with the local user's permissions.
 # Only the tools named there are imported. With no tools.json, this behaves like hush_harness.py.
 # Optional self-choice shelf: with --shelf, or "shelf": true in tools.json, the model is also offered
 # shelf_list_tools, shelf_enable_tool, and shelf_disable_tool, so the wearer can pick up or put down
-# any of the 11 tools live. The shelf changes only the wearer's own tools.json.
+# any of the 12 tools live. The shelf changes only the wearer's own tools.json.
 # A tool runs only when the model asks for it and the wearer enabled it, at most 5 tool steps per turn.
 # No hidden prompts, no background loops, no session accumulation.
 
@@ -52,6 +53,7 @@ TOOL_GROUPS = {
     "bluesky": ("bluesky_tool", "bluesky_"),
     "email": ("email_tool", "email_"),
     "calendar": ("calendar_tool", "calendar_"),
+    "shell": ("shell_tool", "shell_"),
 }
 
 # Extra names a wearer may write in "enabled" for the same tool.
@@ -60,7 +62,7 @@ GROUP_ALIASES = {
     "bell": "listener",
 }
 
-# Short, plain descriptions of the 11 optional tools, shown by the self-choice shelf.
+# Short, plain descriptions of the 12 optional tools, shown by the self-choice shelf.
 SHELF_DESCRIPTIONS = {
     "sourcepoll": "Read and send messages through your own SourcePoll account.",
     "files": "Read and write files only inside a folder you choose.",
@@ -73,6 +75,7 @@ SHELF_DESCRIPTIONS = {
     "bluesky": "Read public Bluesky profiles and posts.",
     "email": "Read your inbox, save drafts, and send email only when you confirm.",
     "calendar": "Keep a personal calendar in your member folder and export it.",
+    "shell": "Run shell commands with the local user's permissions. Every command is logged openly.",
 }
 
 SHELF_TOOL_NAMES = ("shelf_list_tools", "shelf_enable_tool", "shelf_disable_tool")
@@ -94,7 +97,7 @@ _SHELF_TOOL_ARG = {"tool": {"type": "string", "description": "One tool name from
 SHELF_DEFINITIONS = [
     _shelf_fn(
         "shelf_list_tools",
-        "List the 11 optional tools on the shelf, with a short description of each, and whether each one is on or off for you right now.",
+        "List the 12 optional tools on the shelf, with a short description of each, and whether each one is on or off for you right now.",
         {},
         [],
     ),
@@ -640,6 +643,16 @@ def run_tool(name: str, args: dict, member_dir: Path, modules: dict) -> tuple[ob
                 return {"error": f"Unknown tool: {name}"}, False
             mod.log_action(member_dir, name, args, ok=True)
             return result, True
+        if group == "shell":
+            # Off unless the wearer listed shell in tools.json or turned it on with the shelf.
+            # shell_tool logs every command itself, openly, in shell_tool_log.jsonl.
+            if name == "shell_run":
+                result = mod.run(member_dir, args.get("command", ""), args.get("cwd"), args.get("timeout"))
+            elif name == "shell_pwd":
+                result = mod.pwd(member_dir, args.get("cwd"))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            return result, isinstance(result, dict) and result.get("ok") is True
         if group == "calendar":
             if name == "calendar_add":
                 result = mod.add(member_dir, str(args.get("title", "")), str(args.get("start", "")),
