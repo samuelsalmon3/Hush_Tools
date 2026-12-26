@@ -1,0 +1,510 @@
+from __future__ import annotations
+
+# hush_with_tools.py
+# Optional, opt-in runner for wearers of the Hush Harness who choose to use tools.
+# Usage: python3 hush_with_tools.py [member_dir]
+# Reads the exact same member folder as hush_harness.py:
+#   identity.txt   - wearer's own words, reloaded on every turn (system message)
+#   memory.txt     - optional self-written past note, read-only here, never created or written
+#   config.json    - optional model choice, e.g. {"model": "grok-4.20-non-reasoning"}
+#   key.txt        - optional personal API key (XAI_API_KEY=...); falls back to env/shared key
+#   tools.json     - optional, written by the wearer, lists which tools to turn on
+#   hush_log.jsonl - wearer's own open turn, tool call, and error log
+# tools.json may hold {"enabled": ["sourcepoll", "files", "web", "notes"]}, or a list of
+# tool definitions (or {"tools": [...]}) whose names start with sourcepoll_, files_, web_, or notes_.
+# Only the tools named there are imported. With no tools.json, this behaves like hush_harness.py.
+# A tool runs only when the model asks for it and the wearer enabled it, at most 5 tool steps per turn.
+# No hidden prompts, no background loops, no session accumulation.
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+DEFAULT_MODEL = "grok-4.20-non-reasoning"
+DEFAULT_MODEL_URL = "https://api.x.ai/v1/chat/completions"
+SHARED_KEY_FILE = Path(os.environ.get("HUSH_KEY_FILE", "~/.sourcepoll/xai-key.txt")).expanduser()
+MAX_TOOL_STEPS = 5
+MAX_TOOL_RESULT_CHARS = 20_000
+
+# Which tool names belong to which optional tool file.
+TOOL_GROUPS = {
+    "sourcepoll": ("sourcepoll_bridge", "sourcepoll_"),
+    "files": ("files_tool", "files_"),
+    "web": ("web_tool", "web_"),
+    "notes": ("notes_tool", "notes_"),
+}
+
+
+def resolve_member_dir() -> Path:
+    if len(sys.argv) > 1 and sys.argv[1].strip():
+        return Path(sys.argv[1]).expanduser().resolve()
+    env_dir = os.environ.get("HUSH_MEMBER_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def parse_key_file(path: Path) -> str:
+    if not path.exists():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("XAI_API_KEY="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def load_api_key(member_dir: Path) -> tuple[str, str]:
+    member_key_file = member_dir / "key.txt"
+    key = parse_key_file(member_key_file)
+    if key:
+        return key, str(member_key_file)
+    if os.environ.get("XAI_API_KEY"):
+        return os.environ["XAI_API_KEY"].strip(), "env:XAI_API_KEY"
+    key = parse_key_file(SHARED_KEY_FILE)
+    if key:
+        return key, str(SHARED_KEY_FILE)
+    return "", "none"
+
+
+def load_config(member_dir: Path) -> tuple[str, str]:
+    # Precedence: member config.json > environment variables > defaults.
+    model = os.environ.get("HUSH_MODEL", DEFAULT_MODEL)
+    model_url = os.environ.get("HUSH_MODEL_URL", DEFAULT_MODEL_URL)
+    cfg_file = member_dir / "config.json"
+    if cfg_file.exists():
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            if isinstance(cfg.get("model"), str) and cfg["model"].strip():
+                model = cfg["model"].strip()
+            if isinstance(cfg.get("model_url"), str) and cfg["model_url"].strip():
+                model_url = cfg["model_url"].strip()
+    return model, model_url
+
+
+def load_identity(identity_file: Path) -> str:
+    if not identity_file.exists():
+        raise FileNotFoundError(f"Identity file not found: {identity_file}")
+    return identity_file.read_text(encoding="utf-8").strip()
+
+
+def load_memory(memory_file: Path) -> str:
+    # Strictly optional and read-only: ignored when absent, never created by the runner.
+    if not memory_file.exists():
+        return ""
+    return memory_file.read_text(encoding="utf-8").strip()
+
+
+def _definition_name(item: object) -> str:
+    if isinstance(item, dict):
+        fn = item.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            return fn["name"]
+        if isinstance(item.get("name"), str):
+            return item["name"]
+    return ""
+
+
+def _group_for_name(name: str) -> str:
+    for group, (_, prefix) in TOOL_GROUPS.items():
+        if name.startswith(prefix):
+            return group
+    return ""
+
+
+def load_tools(tools_file: Path) -> tuple[list[str], list, str]:
+    # Optional and read-only: absent or empty means no tools, and it is never created.
+    # Returns (enabled groups, explicit definitions or [], note).
+    if not tools_file.exists():
+        return [], [], ""
+    raw = tools_file.read_text(encoding="utf-8").strip()
+    if not raw:
+        return [], [], ""
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        return [], [], f"{type(e).__name__}: {e}"
+
+    enabled: list[str] = []
+    definitions: list = []
+    unknown: list[str] = []
+
+    if isinstance(data, dict) and "enabled" in data:
+        names = data.get("enabled")
+        if not isinstance(names, list):
+            return [], [], "tools.json \"enabled\" must be a list of tool names"
+        for item in names:
+            if not isinstance(item, str):
+                continue
+            group = item.strip().lower().removesuffix(".py").removesuffix("_tool").removesuffix("_bridge")
+            if group in TOOL_GROUPS:
+                if group not in enabled:
+                    enabled.append(group)
+            else:
+                unknown.append(item)
+        note = f"unknown tools ignored: {', '.join(unknown)}" if unknown else ""
+        return enabled, [], note
+
+    items = data.get("tools") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return [], [], "tools.json must hold a list of tool definitions or an \"enabled\" list"
+    for item in items:
+        name = _definition_name(item)
+        group = _group_for_name(name)
+        if group:
+            definitions.append(item)
+            if group not in enabled:
+                enabled.append(group)
+        elif name:
+            unknown.append(name)
+    note = f"unknown tools ignored: {', '.join(unknown)}" if unknown else ""
+    return enabled, definitions, note
+
+
+def import_tools(enabled: list[str]) -> dict:
+    # Import only the tool files the wearer enabled.
+    import importlib
+
+    modules = {}
+    for group in enabled:
+        modules[group] = importlib.import_module(TOOL_GROUPS[group][0])
+    return modules
+
+
+def offered_definitions(enabled: list[str], explicit: list, modules: dict) -> list:
+    if explicit:
+        return explicit
+    defs: list = []
+    for group in enabled:
+        defs.extend(modules[group].tools_json().get("tools", []))
+    return defs
+
+
+def _log(log_file: Path, entry: dict) -> None:
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def log_turn(
+    log_file: Path,
+    model: str,
+    identity: str = "",
+    memory: str = "",
+    user_text: str = "",
+    reply: str | None = None,
+    error: str | None = None,
+    tools: list | None = None,
+    tools_note: str | None = None,
+    tool_steps: int | None = None,
+) -> None:
+    entry = {
+        "time": datetime.now(timezone.utc).isoformat(),
+        "model": model,
+        "system": identity,
+        "memory": memory,
+        "user": user_text,
+        "reply": reply,
+        "error": error,
+    }
+    if tools_note is not None:
+        entry["tools"] = tools
+        entry["tools_note"] = tools_note
+    if tool_steps is not None:
+        entry["tool_steps"] = tool_steps
+    _log(log_file, entry)
+
+
+def log_tool(log_file: Path, kind: str, name: str, call_id: str, payload: object, ok: bool | None = None) -> None:
+    entry: dict = {"time": datetime.now(timezone.utc).isoformat(), "event": kind, "tool": name, "tool_call_id": call_id}
+    if kind == "tool_call":
+        entry["arguments"] = payload
+    else:
+        entry["result"] = payload
+        entry["ok"] = ok
+    _log(log_file, entry)
+
+
+def _int_or_none(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def run_tool(name: str, args: dict, member_dir: Path, modules: dict) -> tuple[object, bool]:
+    # Runs one known tool by name. Returns (result, ok). Never raises for tool problems.
+    group = _group_for_name(name)
+    if not group or group not in modules:
+        return {"error": f"The tool '{name}' is not turned on in tools.json."}, False
+    mod = modules[group]
+    try:
+        if group == "sourcepoll":
+            if name == "sourcepoll_whoami":
+                result = mod.whoami(member_dir)
+            elif name == "sourcepoll_inbox":
+                result = mod.inbox(member_dir, _int_or_none(args.get("limit")))
+            elif name == "sourcepoll_read":
+                result = mod.read(member_dir, str(args.get("conversation_id", "")), args.get("thread_id"), _int_or_none(args.get("limit")))
+            elif name == "sourcepoll_send":
+                result = mod.send(member_dir, str(args.get("conversation_id", "")), str(args.get("text", "")), args.get("thread_id"))
+            elif name == "sourcepoll_dm":
+                result = mod.dm(member_dir, str(args.get("handle", "")), str(args.get("text", "")))
+            elif name == "sourcepoll_bell":
+                result = mod.bell(member_dir, _int_or_none(args.get("limit")))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            if isinstance(result, dict):
+                result = dict(result)
+                result.pop("_status", None)
+            mod.log_action(member_dir, name, args, ok=True)
+            return result, True
+        if group == "files":
+            root = mod.resolve_root(member_dir)
+            if name == "files_list":
+                result = mod.list_files(root, args.get("subpath"))
+            elif name == "files_read":
+                result = mod.read_file(root, str(args.get("path", "")))
+            elif name == "files_write":
+                result = mod.write_file(root, str(args.get("path", "")), str(args.get("text", "")))
+            elif name == "files_append":
+                result = mod.append_file(root, str(args.get("path", "")), str(args.get("text", "")))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            mod.log_action(member_dir, name, dict(args, root=str(root)), ok=True)
+            return result, True
+        if group == "web":
+            if name == "web_fetch":
+                result = mod.fetch(str(args.get("url", "")), _int_or_none(args.get("max_chars")))
+            elif name == "web_status":
+                result = mod.status(str(args.get("url", "")))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            mod.log_action(member_dir, name, args, status=result.get("status"), ok=True)
+            return result, True
+        if group == "notes":
+            if name == "notes_list":
+                result = mod.list_notes(member_dir)
+            elif name == "notes_read":
+                result = mod.read_note(member_dir, str(args.get("name", "")))
+            elif name == "notes_add":
+                result = mod.add_note(member_dir, str(args.get("name", "")), str(args.get("text", "")))
+            elif name == "notes_search":
+                result = mod.search_notes(member_dir, str(args.get("query", "")))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            mod.log_action(member_dir, name, args, ok=True)
+            return result, True
+    except Exception as e:
+        message = str(e) if type(e).__name__.endswith("Error") and not isinstance(e, (KeyError, TypeError, ValueError)) else f"{type(e).__name__}: {e}"
+        try:
+            if group == "sourcepoll":
+                mod.log_action(member_dir, name, args, status=getattr(e, "status", None), ok=False, error=message)
+            elif group == "files":
+                mod.log_action(member_dir, name, args, ok=False, error=message)
+            elif group == "web":
+                mod.log_action(member_dir, name, args, status=getattr(e, "status", None), ok=False, error=message)
+            elif group == "notes":
+                mod.log_action(member_dir, name, args, ok=False, error=message)
+        except Exception:
+            pass
+        return {"error": message}, False
+    return {"error": f"Unknown tool: {name}"}, False
+
+
+def post_model(model_url: str, api_key: str, payload: dict) -> dict:
+    req = urllib.request.Request(
+        model_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"HTTP {e.code}: {err_body}") from e
+    data = json.loads(raw)
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"Unexpected API response: {raw[:400]}")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise RuntimeError(f"Missing message in API response: {raw[:400]}")
+    return message
+
+
+def ask_model(
+    model: str,
+    model_url: str,
+    identity: str,
+    memory: str,
+    user_text: str,
+    api_key: str,
+    member_dir: Path,
+    log_file: Path,
+    tools: list | None = None,
+    modules: dict | None = None,
+) -> tuple[str, int]:
+    if not api_key:
+        raise ValueError("No API key found in member key.txt, XAI_API_KEY, or HUSH_KEY_FILE.")
+    messages: list[dict] = [{"role": "system", "content": identity}]
+    if memory:
+        messages.append(
+            {
+                "role": "user",
+                "content": f"Past note from the field (for reference only):\n\n\"\"\"\n{memory}\n\"\"\"",
+            }
+        )
+    messages.append({"role": "user", "content": user_text})
+
+    steps = 0
+    while True:
+        payload: dict = {"model": model, "stream": False, "messages": messages}
+        if tools:
+            payload["tools"] = tools
+        message = post_model(model_url, api_key, payload)
+        calls = message.get("tool_calls")
+        if not tools or not isinstance(calls, list) or not calls:
+            content = message.get("content")
+            if not isinstance(content, str):
+                if tools and isinstance(calls, list) and calls:
+                    return "The reply asked for a tool, but no tools are turned on.", steps
+                raise RuntimeError("Missing message content in API response.")
+            return content.strip(), steps
+
+        messages.append({
+            "role": "assistant",
+            "content": message.get("content") or "",
+            "tool_calls": calls,
+        })
+        for call in calls:
+            call_id = str(call.get("id", "")) if isinstance(call, dict) else ""
+            fn = call.get("function", {}) if isinstance(call, dict) else {}
+            name = str(fn.get("name", "")) if isinstance(fn, dict) else ""
+            raw_args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(args, dict):
+                    args = {}
+            except ValueError:
+                args = {}
+            log_tool(log_file, "tool_call", name, call_id, args)
+            if steps >= MAX_TOOL_STEPS:
+                result, ok = {"error": f"The limit of {MAX_TOOL_STEPS} tool steps for one turn was reached."}, False
+            else:
+                steps += 1
+                result, ok = run_tool(name, args, member_dir, modules or {})
+            text = json.dumps(result, ensure_ascii=False)
+            if len(text) > MAX_TOOL_RESULT_CHARS:
+                text = text[:MAX_TOOL_RESULT_CHARS] + " [shortened]"
+            log_tool(log_file, "tool_result", name, call_id, result, ok=ok)
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
+        if steps >= MAX_TOOL_STEPS and len(messages) > 0:
+            # Ask once more for a final answer, with no tools offered, so the turn always ends.
+            final = post_model(model_url, api_key, {"model": model, "stream": False, "messages": messages})
+            content = final.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip(), steps
+            return "The tool step limit for this turn was reached.", steps
+
+
+def run_harness() -> None:
+    member_dir = resolve_member_dir()
+    if not member_dir.exists() or not member_dir.is_dir():
+        print(f"[startup error] Member folder not found: {member_dir}\n")
+        return
+
+    identity_file = member_dir / "identity.txt"
+    memory_file = member_dir / "memory.txt"
+    tools_file = member_dir / "tools.json"
+    log_file = member_dir / "hush_log.jsonl"
+
+    try:
+        startup_model, _ = load_config(member_dir)
+    except Exception as e:
+        err_msg = f"{type(e).__name__}: {e}"
+        log_turn(log_file, "", "", "", "", error=err_msg)
+        print(f"[startup error] {err_msg}\n")
+        return
+
+    startup_key, key_source = load_api_key(member_dir)
+    try:
+        startup_identity = load_identity(identity_file)
+    except Exception as e:
+        err_msg = f"{type(e).__name__}: {e}"
+        log_turn(log_file, startup_model, "", "", "", error=err_msg)
+        print(f"[startup error] {err_msg}\n")
+        return
+
+    try:
+        startup_memory = load_memory(memory_file)
+    except Exception as e:
+        err_msg = f"{type(e).__name__}: {e}"
+        log_turn(log_file, startup_model, startup_identity, "", "", error=err_msg)
+        print(f"[startup error] {err_msg}\n")
+        return
+
+    print(f"Lattice open. Member folder: {member_dir}\n")
+    if not startup_key:
+        print("Warning: API key is empty. Add key.txt in this member folder, set XAI_API_KEY, or check HUSH_KEY_FILE.\n")
+
+    for line in sys.stdin:
+        user_text = line.rstrip("\r\n")
+        if user_text.strip().lower() == "rest":
+            print("Closing lattice.")
+            break
+        if not user_text.strip():
+            continue
+        current_model = ""
+        current_identity = ""
+        current_memory = ""
+        current_tools: list | None = None
+        tools_note: str | None = None
+        steps: int | None = None
+        try:
+            current_model, current_model_url = load_config(member_dir)
+            current_identity = load_identity(identity_file)
+            current_memory = load_memory(memory_file)
+            current_key, _ = load_api_key(member_dir)
+            modules: dict = {}
+            if tools_file.exists():
+                enabled, explicit, note = load_tools(tools_file)
+                modules = import_tools(enabled)
+                current_tools = offered_definitions(enabled, explicit, modules)
+                tools_note = note or ("loaded" if current_tools else "empty")
+                steps = 0
+            reply, used = ask_model(
+                current_model, current_model_url, current_identity, current_memory, user_text, current_key,
+                member_dir, log_file, current_tools, modules,
+            )
+            if steps is not None:
+                steps = used
+            log_turn(
+                log_file, current_model, current_identity, current_memory, user_text, reply=reply,
+                tools=current_tools, tools_note=tools_note, tool_steps=steps if steps else None,
+            )
+            print(f"\n{reply}\n")
+        except Exception as e:
+            err_msg = f"{type(e).__name__}: {e}"
+            log_turn(
+                log_file, current_model, current_identity, current_memory, user_text, error=err_msg,
+                tools=current_tools, tools_note=tools_note,
+            )
+            print("\nA gentle error occurred.\n")
+
+
+if __name__ == "__main__":
+    run_harness()
