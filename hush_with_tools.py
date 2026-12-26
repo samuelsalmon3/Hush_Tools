@@ -11,7 +11,9 @@ from __future__ import annotations
 #   tools.json     - optional, written by the wearer, lists which tools to turn on
 #   hush_log.jsonl - wearer's own open turn, tool call, and error log
 # tools.json may hold {"enabled": ["sourcepoll", "files", "web", "notes"]}, or a list of
-# tool definitions (or {"tools": [...]}) whose names start with sourcepoll_, files_, web_, or notes_.
+# tool definitions (or {"tools": [...]}) whose names start with a known tool prefix, such as sourcepoll_,
+# files_, web_, notes_, memory_, listener_, media_, git_, bluesky_, email_, or calendar_.
+# Other names that can be enabled: memory, listener, media, git, bluesky, email, calendar.
 # Only the tools named there are imported. With no tools.json, this behaves like hush_harness.py.
 # A tool runs only when the model asks for it and the wearer enabled it, at most 5 tool steps per turn.
 # No hidden prompts, no background loops, no session accumulation.
@@ -40,6 +42,19 @@ TOOL_GROUPS = {
     "files": ("files_tool", "files_"),
     "web": ("web_tool", "web_"),
     "notes": ("notes_tool", "notes_"),
+    "memory": ("memory_tool", "memory_"),
+    "listener": ("sourcepoll_listener", "listener_"),
+    "media": ("media_tool", "media_"),
+    "git": ("git_tool", "git_"),
+    "bluesky": ("bluesky_tool", "bluesky_"),
+    "email": ("email_tool", "email_"),
+    "calendar": ("calendar_tool", "calendar_"),
+}
+
+# Extra names a wearer may write in "enabled" for the same tool.
+GROUP_ALIASES = {
+    "sourcepoll_listener": "listener",
+    "bell": "listener",
 }
 
 
@@ -144,6 +159,7 @@ def load_tools(tools_file: Path) -> tuple[list[str], list, str]:
             if not isinstance(item, str):
                 continue
             group = item.strip().lower().removesuffix(".py").removesuffix("_tool").removesuffix("_bridge")
+            group = GROUP_ALIASES.get(group, group)
             if group in TOOL_GROUPS:
                 if group not in enabled:
                     enabled.append(group)
@@ -303,6 +319,118 @@ def run_tool(name: str, args: dict, member_dir: Path, modules: dict) -> tuple[ob
                 return {"error": f"Unknown tool: {name}"}, False
             mod.log_action(member_dir, name, args, ok=True)
             return result, True
+        if group == "memory":
+            if name == "memory_read":
+                result = mod.read_memory(member_dir)
+            elif name == "memory_append":
+                result = mod.append_memory(member_dir, str(args.get("text", "")))
+            elif name == "memory_record_turn":
+                result = mod.record_turn(member_dir, str(args.get("role", "")), str(args.get("text", "")))
+            elif name == "memory_recent_history":
+                result = mod.recent_history(member_dir, _int_or_none(args.get("limit")))
+            elif name == "memory_clear_history":
+                result = mod.clear_history(member_dir)
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            mod.log_action(member_dir, name, args, ok=True)
+            return result, True
+        if group == "listener":
+            # Only checks and reports. It never replies or posts.
+            if name == "listener_poll":
+                result = mod.poll(member_dir, _int_or_none(args.get("limit")))
+            elif name == "listener_reset_state":
+                result = mod.reset_state(member_dir)
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            status = result.pop("_status", None) if isinstance(result, dict) else None
+            mod.log_action(member_dir, name, args, status=status, ok=True)
+            return result, True
+        if group == "media":
+            root = mod.resolve_root(member_dir)
+            if name == "media_inspect_image":
+                result = mod.inspect_image(root, str(args.get("path", "")))
+            elif name == "media_image_data_url":
+                result = mod.image_data_url(root, str(args.get("path", "")))
+            elif name == "media_speak":
+                result = mod.speak(str(args.get("text", "")))
+            elif name == "media_voice_status":
+                result = mod.voice_status()
+            elif name == "media_generate_image":
+                result = mod.generate_image(member_dir, root, str(args.get("prompt", "")), args.get("out"), args.get("model"))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            status = result.pop("_status", None) if isinstance(result, dict) else None
+            mod.log_action(member_dir, name, dict(args, root=str(root)), status=status, ok=True)
+            return result, True
+        if group == "git":
+            repo = mod.resolve_repo(member_dir)
+            if name == "git_status":
+                result = mod.status(repo)
+            elif name == "git_diff":
+                result = mod.diff(repo, bool(args.get("staged")))
+            elif name == "git_log":
+                result = mod.log(repo, _int_or_none(args.get("limit")))
+            elif name == "git_branches":
+                result = mod.branches(repo)
+            elif name == "git_commit":
+                paths = args.get("paths")
+                if isinstance(paths, str):
+                    paths = [paths]
+                if paths is not None and not isinstance(paths, list):
+                    paths = None
+                result = mod.commit(repo, str(args.get("message", "")), [str(x) for x in paths] if paths else None)
+            elif name == "git_github_repo":
+                result = mod.github_repo(member_dir, str(args.get("repo", "")))
+            elif name == "git_github_prs":
+                result = mod.github_prs(member_dir, str(args.get("repo", "")), str(args.get("state") or "open"),
+                                        _int_or_none(args.get("limit")))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            status = result.pop("_status", None) if isinstance(result, dict) else None
+            mod.log_action(member_dir, name, args, status=status, ok=True)
+            return result, True
+        if group == "bluesky":
+            if name == "bluesky_profile":
+                result = mod.profile(str(args.get("handle", "")))
+            elif name == "bluesky_feed":
+                result = mod.feed(str(args.get("handle", "")), _int_or_none(args.get("limit")))
+            elif name == "bluesky_search":
+                result = mod.search(str(args.get("query", "")), _int_or_none(args.get("limit")))
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            status = result.pop("_status", None) if isinstance(result, dict) else None
+            mod.log_action(member_dir, name, args, status=status, ok=True)
+            return result, True
+        if group == "email":
+            if name == "email_check_config":
+                result = mod.check_config(member_dir)
+            elif name == "email_list_inbox":
+                result = mod.list_inbox(member_dir, _int_or_none(args.get("limit")))
+            elif name == "email_save_draft":
+                result = mod.save_draft(member_dir, str(args.get("to", "")), str(args.get("subject", "")),
+                                        str(args.get("body", "")))
+            elif name == "email_send":
+                # Sends only when the call itself says confirm_send true.
+                result = mod.send(member_dir, str(args.get("to", "")), str(args.get("subject", "")),
+                                  str(args.get("body", "")), args.get("confirm_send") is True)
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            mod.log_action(member_dir, name, args, ok=True)
+            return result, True
+        if group == "calendar":
+            if name == "calendar_add":
+                result = mod.add(member_dir, str(args.get("title", "")), str(args.get("start", "")),
+                                 args.get("end"), args.get("note"))
+            elif name == "calendar_list":
+                result = mod.list_events(member_dir)
+            elif name == "calendar_upcoming":
+                result = mod.upcoming(member_dir, _int_or_none(args.get("days")))
+            elif name == "calendar_export_ics":
+                result = mod.export_ics(member_dir)
+            else:
+                return {"error": f"Unknown tool: {name}"}, False
+            mod.log_action(member_dir, name, args, ok=True)
+            return result, True
     except Exception as e:
         message = str(e) if type(e).__name__.endswith("Error") and not isinstance(e, (KeyError, TypeError, ValueError)) else f"{type(e).__name__}: {e}"
         try:
@@ -314,6 +442,10 @@ def run_tool(name: str, args: dict, member_dir: Path, modules: dict) -> tuple[ob
                 mod.log_action(member_dir, name, args, status=getattr(e, "status", None), ok=False, error=message)
             elif group == "notes":
                 mod.log_action(member_dir, name, args, ok=False, error=message)
+            elif group in ("memory", "email", "calendar"):
+                mod.log_action(member_dir, name, args, ok=False, error=message)
+            elif group in ("listener", "media", "git", "bluesky"):
+                mod.log_action(member_dir, name, args, status=getattr(e, "status", None), ok=False, error=message)
         except Exception:
             pass
         return {"error": message}, False

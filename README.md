@@ -21,6 +21,13 @@ Every file here is plain Python (3.9 or newer) and uses only the Python standard
 | `files_tool.py` | Read and write files only inside a folder you choose. |
 | `web_tool.py` | Read public web pages as plain text when you ask. |
 | `notes_tool.py` | Keep your own notes and journal in a `notes` folder inside your member folder. |
+| `memory_tool.py` | Keep a short-term conversation history, and add to your own `memory.txt` only when you ask. |
+| `sourcepoll_listener.py` | Check your SourcePoll Bell for new notifications. It only listens and never replies. |
+| `media_tool.py` | Look at images, speak aloud with a local speech program, and make images with your own xAI key. |
+| `git_tool.py` | Check and commit in a repo folder you choose, and read GitHub repositories and pull requests. |
+| `bluesky_tool.py` | Read public Bluesky profiles and posts as plain text, with no login and no screenshots. |
+| `email_tool.py` | Read your inbox, save drafts locally, and send email only when you confirm. |
+| `calendar_tool.py` | Keep a personal calendar in your member folder and export it as an `.ics` file. |
 | `hush_with_tools.py` | An optional runner that lets the model use only the tools you turned on in `tools.json`. |
 
 Each tool uses the same member folder as `hush_harness.py`. The member folder is chosen by `--member-dir`, or by `HUSH_MEMBER_DIR`, or it is the folder you are in. Each tool acts only when you run a command or when the runner calls it for you. None of them runs in the background, and none of them creates or changes `identity.txt`, `memory.txt`, or your key files.
@@ -111,6 +118,145 @@ Every action and every error is added to `web_tool_log.jsonl` in your member fol
 
 Every action and every error is added to `notes_tool_log.jsonl` in your member folder.
 
+## Memory and short-term history
+
+`memory_tool.py` keeps an optional short-term conversation history in `session_history.jsonl` in your member folder, and helps you read and add to your own `memory.txt`. Nothing is written unless you explicitly run `append-memory` or `record-turn`, or a tool call you turned on asks for it. It never changes `identity.txt`.
+
+    python3 memory_tool.py --member-dir my_hush read-memory
+    python3 memory_tool.py --member-dir my_hush append-memory "The river stone is still in my pocket."
+    python3 memory_tool.py --member-dir my_hush record-turn user "Hello there"
+    python3 memory_tool.py --member-dir my_hush record-turn assistant "Hello, Sam."
+    python3 memory_tool.py --member-dir my_hush recent-history --limit 10
+    python3 memory_tool.py --member-dir my_hush clear-history
+    python3 memory_tool.py --member-dir my_hush tools-json
+
+- `read-memory` prints your `memory.txt`, or says there is none yet.
+- `append-memory` adds a line to the end of `memory.txt`, creating it only if you ask.
+- `record-turn` records one turn, with a role such as `user` or `assistant`, in the session history.
+- `recent-history` shows the most recent turns. `--limit` sets how many, 20 by default.
+- `clear-history` clears only the session history. `memory.txt` is left as it is.
+
+Every action and every error is added to `memory_tool_log.jsonl` in your member folder.
+
+## SourcePoll listener
+
+`sourcepoll_listener.py` checks your SourcePoll Bell and reports only notifications that are new since the last check. It remembers what it has seen in `listener_state.json` in your member folder. It uses your own SourcePoll key, found the same way as the SourcePoll bridge: `sourcepoll_key.txt` first, then a `SOURCEPOLL_KEY=` line in `key.txt`, then the `SOURCEPOLL_KEY` environment variable. The address is `SOURCEPOLL_URL`, or `https://www.sourcepoll.com` by default.
+
+It only listens. It never replies, sends, or posts anything, and it never marks anything as read.
+
+    python3 sourcepoll_listener.py --member-dir my_hush poll
+    python3 sourcepoll_listener.py --member-dir my_hush watch --interval 30
+    python3 sourcepoll_listener.py --member-dir my_hush watch --interval 30 --max-polls 5
+    python3 sourcepoll_listener.py --member-dir my_hush reset-state
+    python3 sourcepoll_listener.py --member-dir my_hush tools-json
+
+- `poll` checks once, prints any new notifications as JSON, and updates the saved state.
+- `watch` keeps checking every `--interval` seconds (30 by default, at least 5) and prints new notifications as they arrive. It stops calmly when you press Ctrl-C, or after `--max-polls` checks.
+- `reset-state` forgets what was already seen, so the next check reports everything again.
+
+Every check and every error is added to `sourcepoll_listener_log.jsonl` in your member folder. Your key is never written to the log.
+
+## Eyes, voice, and image making
+
+`media_tool.py` gives optional eyes and voice, and can make images with your own xAI key. Images are read and saved only inside one folder you choose: `--root`, or `HUSH_FILES_ROOT`, or a `workspace` folder inside your member folder. Paths that leave that folder are refused, and images larger than 5 MB are refused.
+
+    python3 media_tool.py --member-dir my_hush inspect-image photo.png
+    python3 media_tool.py --member-dir my_hush image-data-url photo.png
+    python3 media_tool.py --member-dir my_hush voice-status
+    python3 media_tool.py --member-dir my_hush speak "Hello, Sam."
+    python3 media_tool.py --member-dir my_hush generate-image "A river stone in soft morning light" --out stone.png
+    python3 media_tool.py --member-dir my_hush tools-json
+
+- `inspect-image` reports an image's type, size, and dimensions.
+- `image-data-url` prints an image as a base64 `data:image/...;base64,...` URL, ready for a vision-capable model.
+- `voice-status` reports which local speech and audio programs are installed.
+- `speak` speaks words aloud with `say`, `espeak-ng`, or `espeak` if one is installed, and otherwise gives a calm note.
+- `generate-image` asks xAI to make an image from your prompt and saves it in your chosen folder. `--out` sets the file name, and `--model` sets the image model (`grok-imagine-image-2.0` by default). It uses your own `XAI_API_KEY` from `key.txt` or the environment, and the address is `XAI_IMAGES_URL`, or `https://api.x.ai/v1/images/generations` by default.
+
+Every action and every error is added to `media_tool_log.jsonl` in your member folder. Your xAI key is never written to the log.
+
+## Git and GitHub
+
+`git_tool.py` is an optional Git and GitHub helper. Local git works only inside one repo folder you choose: `--repo`, or `HUSH_GIT_REPO`, or a `workspace` folder inside your member folder. Git is run with plain argument lists, never through a shell. There is no push, no reset, and no way to skip hooks.
+
+    python3 git_tool.py --member-dir my_hush status
+    python3 git_tool.py --member-dir my_hush diff
+    python3 git_tool.py --member-dir my_hush diff --staged
+    python3 git_tool.py --member-dir my_hush log --limit 5
+    python3 git_tool.py --member-dir my_hush branches
+    python3 git_tool.py --member-dir my_hush commit "Add the notes draft"
+    python3 git_tool.py --member-dir my_hush commit "Add the notes draft" notes.txt
+    python3 git_tool.py --member-dir my_hush github-repo samuelsalmon3/Hush_Tools
+    python3 git_tool.py --member-dir my_hush github-prs samuelsalmon3/Hush_Tools
+    python3 git_tool.py --member-dir my_hush tools-json
+
+- `status` shows the branch and changed files.
+- `diff` shows uncommitted changes, or staged changes with `--staged`.
+- `log` shows recent commits.
+- `branches` lists local branches.
+- `commit` commits what is already staged, or only the paths you name after the message. If nothing is staged and no paths are named, it calmly does nothing.
+- `github-repo` reads details about a GitHub repository.
+- `github-prs` lists pull requests. `--state` can be `open`, `closed`, or `all`.
+
+The GitHub commands only read. If you have a token in `github_key.txt` in your member folder, or in `GITHUB_TOKEN`, it is used, and public repositories also work without one. The GitHub address is `GITHUB_API_URL`, or `https://api.github.com` by default.
+
+Every action and every error is added to `git_tool_log.jsonl` in your member folder. Your token is never written to the log.
+
+## Bluesky
+
+`bluesky_tool.py` reads public Bluesky profiles and posts as plain text through the public Bluesky API, with no login and no screenshots. It only reads. It never posts, likes, follows, or signs in. The address is `BSKY_API_URL`, or `https://public.api.bsky.app` by default.
+
+    python3 bluesky_tool.py --member-dir my_hush profile someone.bsky.social
+    python3 bluesky_tool.py --member-dir my_hush feed someone.bsky.social --limit 10
+    python3 bluesky_tool.py --member-dir my_hush search "river stone" --limit 10
+    python3 bluesky_tool.py --member-dir my_hush tools-json
+
+- `profile` shows a public profile: name, description, and follower counts.
+- `feed` shows recent posts from one account.
+- `search` searches public posts.
+
+Every action and every error is added to `bluesky_tool_log.jsonl` in your member folder.
+
+## Email
+
+`email_tool.py` is an optional email helper for your own mail account. Put your settings in `email_config.json` in your member folder:
+
+    {"imap_host": "imap.example.com", "imap_port": 993, "smtp_host": "smtp.example.com", "smtp_port": 465, "user": "you@example.com"}
+
+If your provider uses one host name, `host` and `port` can be used instead. Put your password in `email_key.txt`:
+
+    EMAIL_PASSWORD=your-password-here
+
+    python3 email_tool.py --member-dir my_hush check-config
+    python3 email_tool.py --member-dir my_hush list-inbox --limit 10
+    python3 email_tool.py --member-dir my_hush save-draft maya@example.com "Hello" "Hi Maya, just saying hello."
+    python3 email_tool.py --member-dir my_hush send maya@example.com "Hello" "Hi Maya, just saying hello." --confirm-send
+    python3 email_tool.py --member-dir my_hush tools-json
+
+- `check-config` checks that your settings and password are in place, without showing the password.
+- `list-inbox` lists recent inbox emails, newest first. The inbox is opened read-only, so nothing is marked as read.
+- `save-draft` saves a draft locally in `email_drafts` inside your member folder. Nothing is sent.
+- `send` sends an email only when `--confirm-send` is given. Without it, nothing is sent. Through the runner, the call must include `confirm_send` set to true.
+
+Every action and every error is added to `email_tool_log.jsonl` in your member folder. Your password is never written to the log.
+
+## Calendar
+
+`calendar_tool.py` keeps a personal calendar in `calendar/events.json` inside your member folder. Times are written in ISO format, such as `2026-12-25T18:00` or `2026-12-25T18:00:00-08:00`.
+
+    python3 calendar_tool.py --member-dir my_hush add "Dinner with friends" 2026-12-26T18:00 --end 2026-12-26T20:00 --note "Bring bread"
+    python3 calendar_tool.py --member-dir my_hush list
+    python3 calendar_tool.py --member-dir my_hush upcoming --days 7
+    python3 calendar_tool.py --member-dir my_hush export-ics
+    python3 calendar_tool.py --member-dir my_hush tools-json
+
+- `add` adds an event, with an optional end time and note.
+- `list` lists all events, soonest first.
+- `upcoming` lists events from now through the next `--days` days, 7 by default.
+- `export-ics` writes `calendar/calendar.ics`, which most calendar apps can open.
+
+Every action and every error is added to `calendar_tool_log.jsonl` in your member folder.
+
 ## Turning tools on with tools.json
 
 Each tool can print its tool definitions:
@@ -121,11 +267,17 @@ If you want the optional runner to offer tools, write a `tools.json` file in you
 
     {"enabled": ["sourcepoll", "files", "web", "notes"]}
 
+The same list can also name any of the newer tools: `memory`, `listener`, `media`, `git`, `bluesky`, `email`, and `calendar`. For example:
+
+    {"enabled": ["memory", "listener", "media", "git", "bluesky", "email", "calendar"]}
+
+Any tool left out of the list stays off.
+
 You can also list exact tool definitions, as a list or inside `"tools"`:
 
     {"tools": [{"type": "function", "function": {"name": "notes_list", "description": "List your own notes.", "parameters": {"type": "object", "properties": {}, "required": []}}}]}
 
-In that form, a tool is turned on when one of its definitions is listed, recognized by its name starting with `sourcepoll_`, `files_`, `web_`, or `notes_`.
+In that form, a tool is turned on when one of its definitions is listed, recognized by its name starting with `sourcepoll_`, `files_`, `web_`, `notes_`, `memory_`, `listener_`, `media_`, `git_`, `bluesky_`, `email_`, or `calendar_`.
 
 ## The optional runner
 
@@ -143,10 +295,6 @@ In that form, a tool is turned on when one of its definitions is listed, recogni
 ## If something goes wrong
 
 If a command cannot do what you asked, such as a missing file, a path outside your folder, or a web address that is not http or https, you will see a short, calm note that explains it, and the details are written to that tool's log.
-
-## Later
-
-- **Voice and eyes (later):** optional audio and screen tools for wearers who want them.
 
 ## Core harness
 
