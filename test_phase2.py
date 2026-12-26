@@ -1,0 +1,841 @@
+from __future__ import annotations
+
+# test_phase2.py
+# Local checks for memory_tool.py, sourcepoll_listener.py, media_tool.py, git_tool.py,
+# bluesky_tool.py, email_tool.py, calendar_tool.py, and the new opt-in names in hush_with_tools.py.
+# Uses local mock HTTP servers and a local mock SMTP server only. Nothing here touches the live web.
+
+import base64
+import hashlib
+import json
+import os
+import py_compile
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import zlib
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PY = sys.executable
+
+passed = 0
+failed = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"PASS {name}")
+    else:
+        failed += 1
+        print(f"FAIL {name} {detail}")
+
+
+def digest(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_cli(script: str, args: list[str], env_extra: dict | None = None, stdin: str | None = None,
+            timeout: int = 90) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    for name in ("HUSH_MEMBER_DIR", "HUSH_FILES_ROOT", "HUSH_GIT_REPO", "HUSH_MODEL_URL", "SOURCEPOLL_KEY",
+                 "GITHUB_TOKEN", "EMAIL_PASSWORD", "XAI_API_KEY"):
+        env.pop(name, None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run([PY, str(HERE / script), *args], capture_output=True, text=True, env=env, input=stdin,
+                          timeout=timeout)
+
+
+def read_log(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def make_member(base: Path, name: str) -> Path:
+    m = base / name
+    m.mkdir()
+    (m / "identity.txt").write_text("I am a quiet wearer.\n", encoding="utf-8")
+    (m / "memory.txt").write_text("A past note.\n", encoding="utf-8")
+    (m / "key.txt").write_text("XAI_API_KEY=xai-test-key-not-real\n", encoding="utf-8")
+    return m
+
+
+def out_json(p: subprocess.CompletedProcess) -> object:
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def tiny_png(width: int = 2, height: int = 3) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+# ---------- mock servers ----------
+
+SP_KEY = "sak_listener_secret_key_24680"
+NOTIFICATIONS: list[dict] = []
+SP_REQUESTS: list[dict] = []
+
+
+class SourcePollHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        SP_REQUESTS.append({"method": "GET", "path": self.path, "auth": self.headers.get("Authorization")})
+        if self.headers.get("Authorization") != f"Bearer {SP_KEY}":
+            out = json.dumps({"error": "Sign in required"}).encode()
+            self.send_response(401)
+        elif self.path.startswith("/api/me/notifications"):
+            out = json.dumps({"unread": len(NOTIFICATIONS), "notifications": NOTIFICATIONS}).encode()
+            self.send_response(200)
+        else:
+            out = json.dumps({"error": "not found"}).encode()
+            self.send_response(404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def do_POST(self) -> None:
+        SP_REQUESTS.append({"method": "POST", "path": self.path})
+        self.send_response(405)
+        self.end_headers()
+
+
+GH_TOKEN = "ghp_phase2_secret_token_13579"
+GH_REQUESTS: list[dict] = []
+
+
+class GitHubHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        GH_REQUESTS.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        path = self.path.split("?")[0]
+        if path == "/repos/sam/quiet":
+            out = json.dumps({"full_name": "sam/quiet", "description": "A quiet repo", "default_branch": "main",
+                              "html_url": "https://github.com/sam/quiet", "private": False}).encode()
+            self.send_response(200)
+        elif path == "/repos/sam/quiet/pulls":
+            out = json.dumps([{"number": 7, "title": "Add notes", "state": "open", "user": {"login": "beloved"},
+                               "html_url": "https://github.com/sam/quiet/pull/7", "draft": False}]).encode()
+            self.send_response(200)
+        elif path == "/repos/sam/echo":
+            # A server that echoes the token back, to prove scrubbing.
+            out = json.dumps({"message": "bad token " + (self.headers.get("Authorization") or "")}).encode()
+            self.send_response(401)
+        else:
+            out = json.dumps({"message": "Not Found"}).encode()
+            self.send_response(404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+XAI_KEY = "xai-test-key-not-real"
+IMG_REQUESTS: list[dict] = []
+IMG_MODE = {"mode": "b64"}
+PNG = tiny_png()
+
+
+class ImageHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}")
+        IMG_REQUESTS.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+        if self.headers.get("Authorization") != f"Bearer {XAI_KEY}":
+            out = json.dumps({"error": "bad key"}).encode()
+            self.send_response(401)
+        elif IMG_MODE["mode"] == "url":
+            host = self.headers.get("Host")
+            out = json.dumps({"data": [{"url": f"http://{host}/image.png"}]}).encode()
+            self.send_response(200)
+        else:
+            out = json.dumps({"data": [{"b64_json": base64.b64encode(PNG).decode()}]}).encode()
+            self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(PNG)))
+        self.end_headers()
+        self.wfile.write(PNG)
+
+
+BSKY_REQUESTS: list[dict] = []
+
+
+class BskyHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        BSKY_REQUESTS.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        path = self.path.split("?")[0]
+        post = {"uri": "at://did:plc:abc/app.bsky.feed.post/xyz", "author": {"handle": "maya.bsky.social", "displayName": "Maya"},
+                "record": {"text": "The river is quiet today.", "createdAt": "2026-12-25T10:00:00Z"},
+                "likeCount": 3, "repostCount": 1, "replyCount": 0}
+        if path == "/xrpc/app.bsky.actor.getProfile":
+            out = json.dumps({"handle": "maya.bsky.social", "displayName": "Maya", "description": "Walker and reader",
+                              "followersCount": 12, "followsCount": 5, "postsCount": 40}).encode()
+            self.send_response(200)
+        elif path == "/xrpc/app.bsky.feed.getAuthorFeed":
+            out = json.dumps({"feed": [{"post": post}]}).encode()
+            self.send_response(200)
+        elif path == "/xrpc/app.bsky.feed.searchPosts":
+            out = json.dumps({"posts": [post]}).encode()
+            self.send_response(200)
+        else:
+            out = json.dumps({"error": "not found"}).encode()
+            self.send_response(404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+SMTP_LOG: list[str] = []
+SMTP_MESSAGES: list[str] = []
+
+
+class SmtpHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        w = self.wfile
+        w.write(b"220 mock ESMTP\r\n")
+        w.flush()
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                return
+            text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            SMTP_LOG.append(text)
+            cmd = text.upper()
+            if cmd.startswith("EHLO") or cmd.startswith("HELO"):
+                w.write(b"250-mock\r\n250 AUTH PLAIN LOGIN\r\n")
+            elif cmd.startswith("AUTH"):
+                w.write(b"235 ok\r\n")
+            elif cmd.startswith("MAIL") or cmd.startswith("RCPT") or cmd.startswith("RSET") or cmd.startswith("NOOP"):
+                w.write(b"250 ok\r\n")
+            elif cmd.startswith("DATA"):
+                w.write(b"354 go\r\n")
+                w.flush()
+                data = []
+                while True:
+                    d = self.rfile.readline()
+                    if not d or d in (b".\r\n", b".\n"):
+                        break
+                    data.append(d.decode("utf-8", errors="replace"))
+                SMTP_MESSAGES.append("".join(data))
+                w.write(b"250 queued\r\n")
+            elif cmd.startswith("QUIT"):
+                w.write(b"221 bye\r\n")
+                w.flush()
+                return
+            else:
+                w.write(b"250 ok\r\n")
+            w.flush()
+
+
+class SmtpServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+MODEL_REQUESTS: list[dict] = []
+SCRIPT: list[dict] = []
+
+
+class ModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        MODEL_REQUESTS.append(json.loads(self.rfile.read(length) or b"{}"))
+        message = SCRIPT.pop(0) if SCRIPT else {"role": "assistant", "content": "Done."}
+        out = json.dumps({"choices": [{"message": message}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def tool_call(call_id: str, name: str, args: dict) -> dict:
+    return {"role": "assistant", "content": "", "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+def serve(handler) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="hush_phase2_"))
+
+    # ---------- compile ----------
+    for f in sorted(HERE.glob("*.py")):
+        try:
+            py_compile.compile(str(f), doraise=True)
+            check(f"py_compile {f.name}", True)
+        except py_compile.PyCompileError as e:
+            check(f"py_compile {f.name}", False, str(e))
+
+    # ---------- memory ----------
+    mm = make_member(tmp, "memory")
+    md = ["--member-dir", str(mm)]
+    ident_before = digest(mm / "identity.txt")
+    mem_before = digest(mm / "memory.txt")
+    p = run_cli("memory_tool.py", md + ["read-memory"])
+    check("memory read-memory prints memory.txt", p.returncode == 0 and "A past note." in p.stdout, p.stdout + p.stderr)
+    check("memory read does not write history or change memory", not (mm / "session_history.jsonl").exists()
+          and digest(mm / "memory.txt") == mem_before)
+    p = run_cli("memory_tool.py", md + ["append-memory", "The river stone is in my pocket."])
+    text = (mm / "memory.txt").read_text()
+    check("memory append-memory adds a line", p.returncode == 0 and text == "A past note.\nThe river stone is in my pocket.\n", repr(text))
+    p = run_cli("memory_tool.py", md + ["record-turn", "user", "Hello there"])
+    p2 = run_cli("memory_tool.py", md + ["record-turn", "assistant", "Hello, Sam."])
+    p3 = run_cli("memory_tool.py", md + ["record-turn", "user", "How is the lattice?"])
+    check("memory record-turn records turns", p.returncode == 0 and p2.returncode == 0 and p3.returncode == 0
+          and len(read_log(mm / "session_history.jsonl")) == 3, p.stdout + p.stderr)
+    p = run_cli("memory_tool.py", md + ["recent-history"])
+    data = out_json(p)
+    check("memory recent-history returns turns in order", isinstance(data, dict) and [t["text"] for t in data["turns"]]
+          == ["Hello there", "Hello, Sam.", "How is the lattice?"], p.stdout)
+    p = run_cli("memory_tool.py", md + ["recent-history", "--limit", "2"])
+    data = out_json(p)
+    check("memory recent-history --limit", isinstance(data, dict) and [t["role"] for t in data["turns"]] == ["assistant", "user"], p.stdout)
+    p = run_cli("memory_tool.py", md + ["recent-history", "--limit", "0"])
+    check("memory bad limit calm", p.returncode != 0 and "gentle" in p.stdout.lower() and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    mem_after_append = digest(mm / "memory.txt")
+    p = run_cli("memory_tool.py", md + ["clear-history"])
+    check("memory clear-history clears only history", p.returncode == 0 and not (mm / "session_history.jsonl").exists()
+          and digest(mm / "memory.txt") == mem_after_append, p.stdout)
+    p = run_cli("memory_tool.py", md + ["recent-history"])
+    data = out_json(p)
+    check("memory recent-history empty after clear", isinstance(data, dict) and data["turns"] == [], p.stdout)
+    p = run_cli("memory_tool.py", md + ["append-memory", "   "])
+    check("memory empty append refused calmly", p.returncode != 0 and "gentle" in p.stdout.lower(), p.stdout)
+    p = run_cli("memory_tool.py", md + ["tools-json"])
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("memory tools-json names", names == ["memory_read", "memory_append", "memory_record_turn",
+                                               "memory_recent_history", "memory_clear_history"], str(names))
+    check("memory tools.json not created", not (mm / "tools.json").exists())
+    check("memory identity.txt untouched", digest(mm / "identity.txt") == ident_before)
+    actions = {e["action"] for e in read_log(mm / "memory_tool_log.jsonl")}
+    check("memory open log records every action", {"read-memory", "append-memory", "record-turn", "recent-history",
+                                                   "clear-history", "tools-json"} <= actions, str(actions))
+    fresh = tmp / "memory_fresh"
+    fresh.mkdir()
+    p = run_cli("memory_tool.py", ["--member-dir", str(fresh), "read-memory"])
+    run_cli("memory_tool.py", ["--member-dir", str(fresh), "recent-history"])
+    check("memory nothing created by reads", p.returncode == 0 and not (fresh / "memory.txt").exists()
+          and not (fresh / "session_history.jsonl").exists() and not (fresh / "identity.txt").exists(), p.stdout)
+
+    # ---------- listener ----------
+    sp = serve(SourcePollHandler)
+    sp_url = f"http://127.0.0.1:{sp.server_address[1]}"
+    lm = make_member(tmp, "listener")
+    (lm / "sourcepoll_key.txt").write_text(f"SOURCEPOLL_KEY={SP_KEY}\n", encoding="utf-8")
+    ld = ["--member-dir", str(lm)]
+    env_sp = {"SOURCEPOLL_URL": sp_url}
+    lbefore = {n: digest(lm / n) for n in ("identity.txt", "memory.txt", "key.txt", "sourcepoll_key.txt")}
+    NOTIFICATIONS[:] = [
+        {"id": 1, "createdAt": "2026-12-25T10:00:00Z", "text": "Maya sent you a message"},
+        {"id": 2, "createdAt": "2026-12-25T10:05:00Z", "text": "Beloved replied"},
+    ]
+    p = run_cli("sourcepoll_listener.py", ld + ["poll"], env_sp)
+    data = out_json(p)
+    check("listener first poll reports new items", p.returncode == 0 and isinstance(data, dict) and data["new_count"] == 2
+          and [n["id"] for n in data["new"]] == [1, 2], p.stdout + p.stderr)
+    check("listener state saved", (lm / "listener_state.json").exists())
+    check("listener uses GET only", SP_REQUESTS and all(r["method"] == "GET" for r in SP_REQUESTS), str(SP_REQUESTS))
+    check("listener sends bearer key", SP_REQUESTS and SP_REQUESTS[-1]["auth"] == f"Bearer {SP_KEY}")
+    p = run_cli("sourcepoll_listener.py", ld + ["poll"], env_sp)
+    data = out_json(p)
+    check("listener second poll dedupes", isinstance(data, dict) and data["new_count"] == 0 and data["new"] == [], p.stdout)
+    NOTIFICATIONS.append({"id": 3, "createdAt": "2026-12-25T10:10:00Z", "text": "New bell"})
+    p = run_cli("sourcepoll_listener.py", ld + ["poll"], env_sp)
+    data = out_json(p)
+    check("listener reports only the newer item", isinstance(data, dict) and [n["id"] for n in data["new"]] == [3], p.stdout)
+    p = run_cli("sourcepoll_listener.py", ld + ["watch", "--interval", "5", "--max-polls", "2"], env_sp)
+    check("listener watch exits after max-polls", p.returncode == 0 and "Traceback" not in p.stderr
+          and '"polls": 2' in p.stdout, p.stdout + p.stderr)
+    NOTIFICATIONS.append({"id": 4, "createdAt": "2026-12-25T10:15:00Z", "text": "Another bell"})
+    p = run_cli("sourcepoll_listener.py", ld + ["watch", "--interval", "5", "--max-polls", "1"], env_sp)
+    check("listener watch prints new items", p.returncode == 0 and "Another bell" in p.stdout, p.stdout)
+    p = run_cli("sourcepoll_listener.py", ld + ["reset-state"], env_sp)
+    check("listener reset-state removes state", p.returncode == 0 and not (lm / "listener_state.json").exists(), p.stdout)
+    p = run_cli("sourcepoll_listener.py", ld + ["poll"], env_sp)
+    data = out_json(p)
+    check("listener after reset reports all again", isinstance(data, dict) and data["new_count"] == 4, p.stdout)
+    p = run_cli("sourcepoll_listener.py", ld + ["tools-json"], env_sp)
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("listener tools-json names", names == ["listener_poll", "listener_reset_state"], str(names))
+    nokey = tmp / "listener_nokey"
+    nokey.mkdir()
+    p = run_cli("sourcepoll_listener.py", ["--member-dir", str(nokey), "poll"], env_sp)
+    check("listener missing key calm", p.returncode != 0 and "No SourcePoll key" in p.stdout and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    bad = tmp / "listener_badkey"
+    bad.mkdir()
+    (bad / "key.txt").write_text("SOURCEPOLL_KEY=wrong-key\n", encoding="utf-8")
+    p = run_cli("sourcepoll_listener.py", ["--member-dir", str(bad), "poll"], env_sp)
+    check("listener 401 calm, key.txt precedence used", p.returncode != 0 and "401" in p.stdout and "Traceback" not in p.stderr, p.stdout)
+    envk = tmp / "listener_envkey"
+    envk.mkdir()
+    SP_REQUESTS.clear()
+    p = run_cli("sourcepoll_listener.py", ["--member-dir", str(envk), "poll"], dict(env_sp, SOURCEPOLL_KEY=SP_KEY))
+    check("listener env key works", p.returncode == 0 and SP_REQUESTS and SP_REQUESTS[-1]["auth"] == f"Bearer {SP_KEY}", p.stdout)
+    check("listener never posted", all(r["method"] == "GET" for r in SP_REQUESTS))
+    all_logs = "".join(f.read_text() for f in tmp.rglob("sourcepoll_listener_log.jsonl"))
+    check("listener key never logged", SP_KEY not in all_logs and "wrong-key" not in all_logs)
+    actions = {e["action"] for e in read_log(lm / "sourcepoll_listener_log.jsonl")}
+    check("listener open log records actions", {"poll", "watch", "watch-poll", "reset-state", "tools-json"} <= actions, str(actions))
+    check("listener identity/memory/keys untouched", all(digest(lm / n) == lbefore[n] for n in lbefore))
+    sp.shutdown()
+
+    # ---------- media ----------
+    xm = make_member(tmp, "media")
+    ws = xm / "workspace"
+    ws.mkdir()
+    (ws / "tiny.png").write_bytes(PNG)
+    xd = ["--member-dir", str(xm)]
+    xbefore = {n: digest(xm / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+    p = run_cli("media_tool.py", xd + ["inspect-image", "tiny.png"])
+    data = out_json(p)
+    check("media inspect-image", p.returncode == 0 and isinstance(data, dict) and data["mime_type"] == "image/png"
+          and data["bytes"] == len(PNG) and data["width"] == 2 and data["height"] == 3, p.stdout + p.stderr)
+    p = run_cli("media_tool.py", xd + ["image-data-url", "tiny.png"])
+    url = p.stdout.strip()
+    ok_url = url.startswith("data:image/png;base64,") and base64.b64decode(url.split(",", 1)[1]) == PNG
+    check("media image-data-url", p.returncode == 0 and ok_url, p.stdout[:120])
+    p = run_cli("media_tool.py", xd + ["inspect-image", "../identity.txt"])
+    check("media path traversal rejected", p.returncode != 0 and "outside" in p.stdout and "quiet wearer" not in p.stdout
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    outside = tmp / "outside.png"
+    outside.write_bytes(PNG)
+    (ws / "link.png").symlink_to(outside)
+    p = run_cli("media_tool.py", xd + ["image-data-url", "link.png"])
+    check("media symlink escape rejected", p.returncode != 0 and "outside" in p.stdout, p.stdout)
+    p = run_cli("media_tool.py", xd + ["inspect-image", str(xm / "identity.txt")])
+    check("media absolute path outside rejected", p.returncode != 0 and "gentle" in p.stdout.lower(), p.stdout)
+    (ws / "big.png").write_bytes(PNG + b"\x00" * (5 * 1024 * 1024))
+    p = run_cli("media_tool.py", xd + ["inspect-image", "big.png"])
+    check("media size cap", p.returncode != 0 and "5 MB" in p.stdout, p.stdout)
+    (ws / "notes.txt").write_text("not an image")
+    p = run_cli("media_tool.py", xd + ["inspect-image", "notes.txt"])
+    check("media non-image calm", p.returncode != 0 and "does not look like" in p.stdout, p.stdout)
+    p = run_cli("media_tool.py", xd + ["inspect-image", "missing.png"])
+    check("media missing image calm", p.returncode != 0 and "Not found" in p.stdout and "Traceback" not in p.stderr, p.stdout)
+    p = run_cli("media_tool.py", xd + ["voice-status"])
+    data = out_json(p)
+    check("media voice-status", p.returncode == 0 and isinstance(data, dict) and "speech_available" in data
+          and set(data["speech_programs"]) == {"say", "espeak-ng", "espeak"}, p.stdout + p.stderr)
+    p = run_cli("media_tool.py", xd + ["speak", "Hello there"])
+    data = out_json(p)
+    if isinstance(data, dict) and data.get("speech_available") is False:
+        pass
+    status = out_json(run_cli("media_tool.py", xd + ["voice-status"]))
+    if isinstance(status, dict) and not status["speech_available"]:
+        check("media speak calm note when no speech program", p.returncode == 0 and isinstance(data, dict)
+              and data["spoken"] is False and "No local speech program" in data["note"], p.stdout)
+    else:
+        check("media speak runs installed speech program", p.returncode == 0 and isinstance(data, dict) and data["spoken"] is True, p.stdout)
+    p = run_cli("media_tool.py", xd + ["speak", ""])
+    check("media speak empty calm", p.returncode != 0 and "gentle" in p.stdout.lower(), p.stdout)
+
+    img = serve(ImageHandler)
+    img_url = f"http://127.0.0.1:{img.server_address[1]}/v1/images/generations"
+    env_img = {"XAI_IMAGES_URL": img_url}
+    IMG_MODE["mode"] = "b64"
+    p = run_cli("media_tool.py", xd + ["generate-image", "A river stone", "--out", "stone.png"], env_img)
+    data = out_json(p)
+    check("media generate-image saves b64 image", p.returncode == 0 and (ws / "stone.png").read_bytes() == PNG
+          and isinstance(data, dict) and data["saved"] == "stone.png", p.stdout + p.stderr)
+    req = IMG_REQUESTS[-1] if IMG_REQUESTS else {}
+    check("media generate-image request", req.get("auth") == f"Bearer {XAI_KEY}" and req.get("body", {}).get("prompt") == "A river stone"
+          and req.get("body", {}).get("model") == "grok-imagine-image-2.0" and req.get("path") == "/v1/images/generations", str(req))
+    IMG_MODE["mode"] = "url"
+    p = run_cli("media_tool.py", xd + ["generate-image", "A quiet lake", "--out", "art/lake.png", "--model", "grok-imagine-image"], env_img)
+    check("media generate-image saves url image", p.returncode == 0 and (ws / "art" / "lake.png").read_bytes() == PNG, p.stdout + p.stderr)
+    check("media generate-image custom model", IMG_REQUESTS[-1]["body"].get("model") == "grok-imagine-image")
+    p = run_cli("media_tool.py", xd + ["generate-image", "escape", "--out", "../escaped.png"], env_img)
+    check("media generate-image traversal rejected", p.returncode != 0 and "outside" in p.stdout and not (xm / "escaped.png").exists(), p.stdout)
+    p = run_cli("media_tool.py", xd + ["generate-image", "default name"], env_img)
+    data = out_json(p)
+    check("media generate-image default name", p.returncode == 0 and isinstance(data, dict)
+          and data["saved"].startswith("generated-") and (ws / data["saved"]).exists(), p.stdout)
+    nokey = tmp / "media_nokey"
+    nokey.mkdir()
+    IMG_REQUESTS.clear()
+    p = run_cli("media_tool.py", ["--member-dir", str(nokey), "generate-image", "x"], env_img)
+    check("media generate-image missing key calm", p.returncode != 0 and "No xAI key" in p.stdout and not IMG_REQUESTS
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    envkey = tmp / "media_envkey"
+    envkey.mkdir()
+    p = run_cli("media_tool.py", ["--member-dir", str(envkey), "generate-image", "env", "--out", "env.png"],
+                dict(env_img, XAI_API_KEY=XAI_KEY))
+    check("media generate-image env key", p.returncode == 0 and (envkey / "workspace" / "env.png").exists(), p.stdout)
+    p = run_cli("media_tool.py", xd + ["tools-json"])
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("media tools-json names", names == ["media_inspect_image", "media_image_data_url", "media_speak",
+                                              "media_voice_status", "media_generate_image"], str(names))
+    all_logs = "".join(f.read_text() for f in tmp.rglob("media_tool_log.jsonl"))
+    check("media xAI key never logged", XAI_KEY not in all_logs)
+    actions = {e["action"] for e in read_log(xm / "media_tool_log.jsonl")}
+    check("media open log records actions", {"inspect-image", "image-data-url", "voice-status", "speak", "generate-image",
+                                             "tools-json"} <= actions, str(actions))
+    check("media identity/memory/key untouched", all(digest(xm / n) == xbefore[n] for n in xbefore))
+    img.shutdown()
+
+    # ---------- git ----------
+    gm = make_member(tmp, "git")
+    repo = gm / "workspace"
+    repo.mkdir()
+    gd = ["--member-dir", str(gm)]
+    gbefore = {n: digest(gm / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "wearer@example.com")
+    git("config", "user.name", "Wearer")
+    git("config", "commit.gpgsign", "false")
+    p = run_cli("git_tool.py", gd + ["status"])
+    data = out_json(p)
+    check("git status on empty repo", p.returncode == 0 and isinstance(data, dict) and data["clean"] is True, p.stdout + p.stderr)
+    (repo / "notes.txt").write_text("first line\n")
+    p = run_cli("git_tool.py", gd + ["status"])
+    data = out_json(p)
+    check("git status shows untracked", isinstance(data, dict) and any("notes.txt" in c for c in data["changes"]), p.stdout)
+    p = run_cli("git_tool.py", gd + ["commit", "Nothing staged"])
+    check("git commit with nothing staged calm", p.returncode != 0 and "Nothing is staged" in p.stdout
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    p = run_cli("git_tool.py", gd + ["commit", "Add notes", "notes.txt"])
+    data = out_json(p)
+    check("git commit named path", p.returncode == 0 and isinstance(data, dict) and data["files"] == ["notes.txt"], p.stdout + p.stderr)
+    (repo / "notes.txt").write_text("first line\nsecond line\n")
+    p = run_cli("git_tool.py", gd + ["diff"])
+    data = out_json(p)
+    check("git diff shows change", isinstance(data, dict) and "+second line" in data["diff"], p.stdout)
+    git("add", "notes.txt")
+    p = run_cli("git_tool.py", gd + ["diff", "--staged"])
+    data = out_json(p)
+    check("git diff --staged", isinstance(data, dict) and data["staged"] is True and "+second line" in data["diff"], p.stdout)
+    (repo / "other.txt").write_text("not staged\n")
+    p = run_cli("git_tool.py", gd + ["commit", "Second line"])
+    data = out_json(p)
+    check("git commit staged only", p.returncode == 0 and isinstance(data, dict) and data["files"] == ["notes.txt"]
+          and (repo / "other.txt").exists() and "other.txt" in git("status", "--short").stdout, p.stdout)
+    p = run_cli("git_tool.py", gd + ["log"])
+    data = out_json(p)
+    check("git log", isinstance(data, dict) and [c["subject"] for c in data["commits"]] == ["Second line", "Add notes"], p.stdout)
+    p = run_cli("git_tool.py", gd + ["log", "--limit", "1"])
+    data = out_json(p)
+    check("git log --limit", isinstance(data, dict) and len(data["commits"]) == 1, p.stdout)
+    git("branch", "side")
+    p = run_cli("git_tool.py", gd + ["branches"])
+    data = out_json(p)
+    check("git branches", isinstance(data, dict) and "side" in data["branches"] and data["current"] in data["branches"], p.stdout)
+    p = run_cli("git_tool.py", gd + ["commit", "escape", "../identity.txt"])
+    check("git commit path outside repo refused", p.returncode != 0 and "outside" in p.stdout, p.stdout)
+    p = run_cli("git_tool.py", gd + ["commit", ""])
+    check("git empty message calm", p.returncode != 0 and "commit message" in p.stdout, p.stdout)
+    notrepo = tmp / "git_notrepo"
+    notrepo.mkdir()
+    p = run_cli("git_tool.py", ["--member-dir", str(notrepo), "--repo", str(notrepo), "status"])
+    check("git non-repo folder calm", p.returncode != 0 and "gentle" in p.stdout.lower() and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    helptext = run_cli("git_tool.py", ["--help"]).stdout
+    check("git has no push or reset command", "push" not in helptext and "reset" not in helptext, helptext)
+    source = (HERE / "git_tool.py").read_text()
+    check("git source never uses shell or force flags", "shell=True" not in source and '"--force"' not in source
+          and '"--no-verify"' not in source and '"--hard"' not in source)
+
+    gh = serve(GitHubHandler)
+    gh_url = f"http://127.0.0.1:{gh.server_address[1]}"
+    (gm / "github_key.txt").write_text(f"GITHUB_TOKEN={GH_TOKEN}\n", encoding="utf-8")
+    p = run_cli("git_tool.py", gd + ["github-repo", "sam/quiet"], {"GITHUB_API_URL": gh_url})
+    data = out_json(p)
+    check("git github-repo", p.returncode == 0 and isinstance(data, dict) and data["full_name"] == "sam/quiet", p.stdout + p.stderr)
+    check("git github-repo sends token", GH_REQUESTS and GH_REQUESTS[-1]["auth"] == f"Bearer {GH_TOKEN}", str(GH_REQUESTS))
+    p = run_cli("git_tool.py", gd + ["github-prs", "sam/quiet"], {"GITHUB_API_URL": gh_url})
+    data = out_json(p)
+    check("git github-prs", p.returncode == 0 and isinstance(data, dict) and data["pull_requests"][0]["number"] == 7
+          and data["pull_requests"][0]["user"] == "beloved", p.stdout)
+    (gm / "github_key.txt").unlink()
+    GH_REQUESTS.clear()
+    p = run_cli("git_tool.py", gd + ["github-repo", "https://github.com/sam/quiet.git"], {"GITHUB_API_URL": gh_url})
+    check("git github-repo works unauthenticated", p.returncode == 0 and GH_REQUESTS and GH_REQUESTS[-1]["auth"] is None, p.stdout)
+    p = run_cli("git_tool.py", gd + ["github-repo", "sam/echo"], {"GITHUB_API_URL": gh_url, "GITHUB_TOKEN": GH_TOKEN})
+    check("git github error calm and token scrubbed", p.returncode != 0 and "401" in p.stdout and GH_TOKEN not in p.stdout
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    p = run_cli("git_tool.py", gd + ["github-repo", "not a repo"], {"GITHUB_API_URL": gh_url})
+    check("git bad repo name calm", p.returncode != 0 and "owner/repo" in p.stdout, p.stdout)
+    p = run_cli("git_tool.py", gd + ["tools-json"])
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("git tools-json names", names == ["git_status", "git_diff", "git_log", "git_branches", "git_commit",
+                                            "git_github_repo", "git_github_prs"], str(names))
+    all_logs = "".join(f.read_text() for f in tmp.rglob("git_tool_log.jsonl"))
+    check("git token never logged", GH_TOKEN not in all_logs)
+    actions = {e["action"] for e in read_log(gm / "git_tool_log.jsonl")}
+    check("git open log records actions", {"status", "diff", "log", "branches", "commit", "github-repo", "github-prs",
+                                           "tools-json"} <= actions, str(actions))
+    check("git identity/memory/key untouched", all(digest(gm / n) == gbefore[n] for n in gbefore))
+    gh.shutdown()
+
+    # ---------- bluesky ----------
+    bs = serve(BskyHandler)
+    bm = make_member(tmp, "bluesky")
+    bd = ["--member-dir", str(bm)]
+    env_bs = {"BSKY_API_URL": f"http://127.0.0.1:{bs.server_address[1]}"}
+    p = run_cli("bluesky_tool.py", bd + ["profile", "@maya.bsky.social"], env_bs)
+    check("bluesky profile as text", p.returncode == 0 and "@maya.bsky.social" in p.stdout and "Walker and reader" in p.stdout
+          and "Followers: 12" in p.stdout, p.stdout + p.stderr)
+    check("bluesky profile request, no auth", BSKY_REQUESTS and BSKY_REQUESTS[-1]["path"].startswith("/xrpc/app.bsky.actor.getProfile?actor=maya.bsky.social")
+          and BSKY_REQUESTS[-1]["auth"] is None, str(BSKY_REQUESTS))
+    p = run_cli("bluesky_tool.py", bd + ["feed", "maya.bsky.social", "--limit", "5"], env_bs)
+    check("bluesky feed as text", p.returncode == 0 and "The river is quiet today." in p.stdout
+          and "https://bsky.app/profile/maya.bsky.social/post/xyz" in p.stdout and "limit=5" in BSKY_REQUESTS[-1]["path"], p.stdout)
+    p = run_cli("bluesky_tool.py", bd + ["search", "river stone", "--limit", "3"], env_bs)
+    check("bluesky search as text", p.returncode == 0 and "The river is quiet today." in p.stdout
+          and "q=river+stone" in BSKY_REQUESTS[-1]["path"], p.stdout + BSKY_REQUESTS[-1]["path"])
+    p = run_cli("bluesky_tool.py", bd + ["search", "  "], env_bs)
+    check("bluesky empty search calm", p.returncode != 0 and "gentle" in p.stdout.lower() and "Traceback" not in p.stderr, p.stdout)
+    p = run_cli("bluesky_tool.py", bd + ["feed", "maya.bsky.social", "--limit", "0"], env_bs)
+    check("bluesky bad limit calm", p.returncode != 0 and "gentle" in p.stdout.lower(), p.stdout)
+    p = run_cli("bluesky_tool.py", bd + ["tools-json"], env_bs)
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("bluesky tools-json names", names == ["bluesky_profile", "bluesky_feed", "bluesky_search"], str(names))
+    actions = {e["action"] for e in read_log(bm / "bluesky_tool_log.jsonl")}
+    check("bluesky open log records actions", {"profile", "feed", "search", "tools-json"} <= actions, str(actions))
+    bs.shutdown()
+    p = run_cli("bluesky_tool.py", bd + ["profile", "maya.bsky.social"], env_bs)
+    check("bluesky unreachable calm", p.returncode != 0 and "Could not reach Bluesky" in p.stdout and "Traceback" not in p.stderr, p.stdout + p.stderr)
+
+    # ---------- email ----------
+    em = make_member(tmp, "email")
+    ed = ["--member-dir", str(em)]
+    smtp = SmtpServer(("127.0.0.1", 0), SmtpHandler)
+    threading.Thread(target=smtp.serve_forever, daemon=True).start()
+    smtp_port = smtp.server_address[1]
+    p = run_cli("email_tool.py", ed + ["check-config"])
+    check("email missing config calm", p.returncode != 0 and "email_config.json" in p.stdout and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    (em / "email_config.json").write_text(json.dumps({"host": "127.0.0.1", "imap_port": 1, "smtp_port": smtp_port,
+                                                      "smtp_security": "plain", "user": "wearer@example.com"}), encoding="utf-8")
+    p = run_cli("email_tool.py", ed + ["check-config"])
+    data = out_json(p)
+    check("email check-config without password", p.returncode == 0 and isinstance(data, dict) and data["password_found"] is False
+          and data["ready"] is False and data["smtp_port"] == smtp_port, p.stdout)
+    EMAIL_PW = "mail-secret-pw-9988"
+    (em / "email_key.txt").write_text(f"EMAIL_PASSWORD={EMAIL_PW}\n", encoding="utf-8")
+    p = run_cli("email_tool.py", ed + ["check-config"])
+    data = out_json(p)
+    check("email check-config ready", isinstance(data, dict) and data["ready"] is True and EMAIL_PW not in p.stdout, p.stdout)
+    p = run_cli("email_tool.py", ed + ["save-draft", "maya@example.com", "Hello", "Hi Maya, just saying hello."])
+    drafts = sorted((em / "email_drafts").glob("*.eml")) if (em / "email_drafts").exists() else []
+    draft_text = drafts[0].read_text() if drafts else ""
+    check("email save-draft writes local draft", p.returncode == 0 and len(drafts) == 1 and "Subject: Hello" in draft_text
+          and "maya@example.com" in draft_text and "just saying hello" in draft_text, p.stdout + p.stderr)
+    check("email draft did not contact a server", not SMTP_LOG)
+    p = run_cli("email_tool.py", ed + ["save-draft", "not-an-address", "Hello", "Body"])
+    check("email bad address calm", p.returncode != 0 and "email address" in p.stdout, p.stdout)
+    p = run_cli("email_tool.py", ed + ["send", "maya@example.com", "Hello", "Hi"])
+    check("email send without confirm sends nothing", p.returncode != 0 and "confirm-send" in p.stdout and not SMTP_LOG
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    p = run_cli("email_tool.py", ed + ["send", "maya@example.com", "Hello", "Hi Maya", "--confirm-send"])
+    data = out_json(p)
+    check("email send with confirm sends through mock SMTP", p.returncode == 0 and isinstance(data, dict) and data["sent"] is True
+          and SMTP_MESSAGES and "Subject: Hello" in SMTP_MESSAGES[-1] and "Hi Maya" in SMTP_MESSAGES[-1], p.stdout + p.stderr + str(SMTP_LOG))
+    p = run_cli("email_tool.py", ed + ["list-inbox"])
+    check("email list-inbox unreachable calm", p.returncode != 0 and "Could not reach the mail server" in p.stdout
+          and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    p = run_cli("email_tool.py", ed + ["tools-json"])
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("email tools-json names", names == ["email_check_config", "email_list_inbox", "email_save_draft", "email_send"], str(names))
+    all_logs = "".join(f.read_text() for f in tmp.rglob("email_tool_log.jsonl"))
+    check("email password never logged", EMAIL_PW not in all_logs)
+    actions = {e["action"] for e in read_log(em / "email_tool_log.jsonl")}
+    check("email open log records actions", {"check-config", "save-draft", "send", "list-inbox", "tools-json"} <= actions, str(actions))
+    smtp.shutdown()
+
+    # ---------- calendar ----------
+    cm = make_member(tmp, "calendar")
+    cd = ["--member-dir", str(cm)]
+    cbefore = {n: digest(cm / n) for n in ("identity.txt", "memory.txt", "key.txt")}
+    soon = (datetime.now() + timedelta(days=2)).replace(microsecond=0)
+    later = (datetime.now() + timedelta(days=30)).replace(microsecond=0)
+    past = (datetime.now() - timedelta(days=3)).replace(microsecond=0)
+    p = run_cli("calendar_tool.py", cd + ["add", "Dinner with friends", soon.isoformat(), "--end",
+                                          (soon + timedelta(hours=2)).isoformat(), "--note", "Bring bread, and jam; maybe"])
+    data = out_json(p)
+    check("calendar add", p.returncode == 0 and isinstance(data, dict) and data["added"]["title"] == "Dinner with friends"
+          and (cm / "calendar" / "events.json").exists(), p.stdout + p.stderr)
+    run_cli("calendar_tool.py", cd + ["add", "Far away plan", later.isoformat()])
+    run_cli("calendar_tool.py", cd + ["add", "Past walk", past.isoformat()])
+    p = run_cli("calendar_tool.py", cd + ["list"])
+    data = out_json(p)
+    check("calendar list sorted", isinstance(data, dict) and [e["title"] for e in data["events"]]
+          == ["Past walk", "Dinner with friends", "Far away plan"], p.stdout)
+    p = run_cli("calendar_tool.py", cd + ["upcoming", "--days", "7"])
+    data = out_json(p)
+    check("calendar upcoming", isinstance(data, dict) and [e["title"] for e in data["events"]] == ["Dinner with friends"], p.stdout)
+    p = run_cli("calendar_tool.py", cd + ["upcoming"])
+    data = out_json(p)
+    check("calendar upcoming default 7 days", isinstance(data, dict) and data["days"] == 7, p.stdout)
+    p = run_cli("calendar_tool.py", cd + ["add", "Bad time", "tomorrow evening"])
+    check("calendar bad time calm", p.returncode != 0 and "ISO" in p.stdout and "Traceback" not in p.stderr, p.stdout + p.stderr)
+    p = run_cli("calendar_tool.py", cd + ["add", "Backwards", soon.isoformat(), "--end", past.isoformat()])
+    check("calendar end before start calm", p.returncode != 0 and "before" in p.stdout, p.stdout)
+    p = run_cli("calendar_tool.py", cd + ["export-ics"])
+    ics = (cm / "calendar" / "calendar.ics").read_bytes().decode("utf-8") if (cm / "calendar" / "calendar.ics").exists() else ""
+    check("calendar export-ics", p.returncode == 0 and ics.startswith("BEGIN:VCALENDAR\r\n") and ics.count("BEGIN:VEVENT") == 3
+          and "SUMMARY:Dinner with friends" in ics and "Bring bread\\, and jam\\; maybe" in ics
+          and ics.rstrip("\r\n").endswith("END:VCALENDAR"), repr(ics[:400]))
+    p = run_cli("calendar_tool.py", cd + ["tools-json"])
+    names = [t["function"]["name"] for t in (out_json(p) or {}).get("tools", [])]
+    check("calendar tools-json names", names == ["calendar_add", "calendar_list", "calendar_upcoming", "calendar_export_ics"], str(names))
+    actions = {e["action"] for e in read_log(cm / "calendar_tool_log.jsonl")}
+    check("calendar open log records actions", {"add", "list", "upcoming", "export-ics", "tools-json"} <= actions, str(actions))
+    check("calendar identity/memory/key untouched", all(digest(cm / n) == cbefore[n] for n in cbefore))
+
+    # ---------- runner ----------
+    model = serve(ModelHandler)
+    model_url = f"http://127.0.0.1:{model.server_address[1]}/v1/chat/completions"
+
+    rn = make_member(tmp, "runner_none")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hello."}]
+    r = run_cli("hush_with_tools.py", [str(rn)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    check("runner no tools.json sends no tools", MODEL_REQUESTS and "tools" not in MODEL_REQUESTS[0], json.dumps(MODEL_REQUESTS)[:200])
+
+    ro = make_member(tmp, "runner_old_four")
+    (ro / "tools.json").write_text(json.dumps({"enabled": ["sourcepoll", "files", "web", "notes"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hello."}]
+    run_cli("hush_with_tools.py", [str(ro)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    offered = [t["function"]["name"] for t in MODEL_REQUESTS[0].get("tools", [])] if MODEL_REQUESTS else []
+    check("runner old four still offers only 16", len(offered) == 16 and not any(
+        n.startswith(("memory_", "listener_", "media_", "git_", "bluesky_", "email_", "calendar_")) for n in offered), str(offered))
+
+    ra = make_member(tmp, "runner_all_new")
+    (ra / "tools.json").write_text(json.dumps({"enabled": ["memory", "listener", "media", "git", "bluesky", "email", "calendar",
+                                                            "memory_tool", "git_tool.py"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hello."}]
+    run_cli("hush_with_tools.py", [str(ra)], {"HUSH_MODEL_URL": model_url}, stdin="Hi\nrest\n")
+    offered = [t["function"]["name"] for t in MODEL_REQUESTS[0].get("tools", [])] if MODEL_REQUESTS else []
+    expected = ["memory_read", "listener_poll", "media_generate_image", "git_commit", "bluesky_feed", "email_send", "calendar_add"]
+    check("runner all seven new tools enabled", len(offered) == 5 + 2 + 5 + 7 + 3 + 4 + 4 and all(e in offered for e in expected)
+          and len(offered) == len(set(offered)), str(offered))
+    check("runner new tools do not include old ones", not any(n.startswith(("sourcepoll_", "files_", "web_", "notes_")) for n in offered))
+
+    # memory through runner writes only when asked
+    rm = make_member(tmp, "runner_memory")
+    (rm / "tools.json").write_text(json.dumps({"enabled": ["memory"]}), encoding="utf-8")
+    rmbefore = {n: digest(rm / n) for n in ("identity.txt", "memory.txt")}
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("m1", "memory_record_turn", {"role": "user", "text": "Remember the river."}),
+        tool_call("m2", "memory_append", {"text": "The river was remembered."}),
+        {"role": "assistant", "content": "Recorded."},
+    ]
+    r = run_cli("hush_with_tools.py", [str(rm)], {"HUSH_MODEL_URL": model_url}, stdin="remember\nrest\n")
+    check("runner memory tools executed", "Recorded." in r.stdout and (rm / "session_history.jsonl").exists()
+          and "The river was remembered." in (rm / "memory.txt").read_text(), r.stdout + r.stderr)
+    check("runner memory identity untouched", digest(rm / "identity.txt") == rmbefore["identity.txt"])
+    check("runner memory tool log written", any(e["action"] == "memory_append" for e in read_log(rm / "memory_tool_log.jsonl")))
+
+    # new tool not enabled is refused
+    ru = make_member(tmp, "runner_new_unenabled")
+    (ru / "tools.json").write_text(json.dumps({"enabled": ["notes"]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("u1", "calendar_add", {"title": "Nope", "start": soon.isoformat()}),
+        tool_call("u2", "memory_append", {"text": "Nope"}),
+        {"role": "assistant", "content": "Those are off."},
+    ]
+    r = run_cli("hush_with_tools.py", [str(ru)], {"HUSH_MODEL_URL": model_url}, stdin="add\nrest\n")
+    check("runner refuses new tools not enabled", not (ru / "calendar").exists()
+          and (ru / "memory.txt").read_text() == "A past note.\n", r.stdout + r.stderr)
+
+    # calendar, email draft, media inspect through runner
+    rc = make_member(tmp, "runner_mixed")
+    (rc / "tools.json").write_text(json.dumps({"enabled": ["calendar", "email", "media"]}), encoding="utf-8")
+    (rc / "workspace").mkdir()
+    (rc / "workspace" / "tiny.png").write_bytes(PNG)
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [
+        tool_call("c1", "calendar_add", {"title": "Tea", "start": soon.isoformat()}),
+        tool_call("c2", "email_save_draft", {"to": "maya@example.com", "subject": "Tea", "body": "Tea soon?"}),
+        tool_call("c3", "media_inspect_image", {"path": "tiny.png"}),
+        tool_call("c4", "email_send", {"to": "maya@example.com", "subject": "Tea", "body": "Tea soon?", "confirm_send": False}),
+        {"role": "assistant", "content": "All set."},
+    ]
+    r = run_cli("hush_with_tools.py", [str(rc)], {"HUSH_MODEL_URL": model_url}, stdin="plan\nrest\n")
+    results = [e for e in read_log(rc / "hush_log.jsonl") if e.get("event") == "tool_result"]
+    by_tool = {e.get("tool"): e for e in results}
+    check("runner calendar add executed", by_tool.get("calendar_add", {}).get("ok") is True
+          and (rc / "calendar" / "events.json").exists(), json.dumps(results)[:400])
+    check("runner email draft saved", by_tool.get("email_save_draft", {}).get("ok") is True
+          and len(list((rc / "email_drafts").glob("*.eml"))) == 1, json.dumps(results)[:400])
+    check("runner media inspect executed", by_tool.get("media_inspect_image", {}).get("ok") is True
+          and "image/png" in json.dumps(by_tool.get("media_inspect_image", {}).get("result")), json.dumps(results)[:400])
+    send_res = by_tool.get("email_send", {})
+    check("runner email send without confirm refused", send_res.get("ok") is False
+          and "confirm" in json.dumps(send_res.get("result")), json.dumps(send_res))
+
+    # explicit definition form for a new tool
+    rx = make_member(tmp, "runner_defs_new")
+    sys.path.insert(0, str(HERE))
+    import bluesky_tool  # noqa: E402
+    (rx / "tools.json").write_text(json.dumps({"tools": [bluesky_tool.tools_json()["tools"][0]]}), encoding="utf-8")
+    MODEL_REQUESTS.clear()
+    SCRIPT[:] = [{"role": "assistant", "content": "Hi."}]
+    run_cli("hush_with_tools.py", [str(rx)], {"HUSH_MODEL_URL": model_url}, stdin="hi\nrest\n")
+    offered = [t["function"]["name"] for t in MODEL_REQUESTS[0].get("tools", [])] if MODEL_REQUESTS else []
+    check("runner explicit bluesky definition offered", offered == ["bluesky_profile"], str(offered))
+    model.shutdown()
+
+    # ---------- dashes ----------
+    for f in sorted(p for p in HERE.iterdir() if p.is_file()):
+        try:
+            content = f.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        check(f"no em or en dashes in {f.name}", "\u2014" not in content and "\u2013" not in content)
+
+    print(f"\n{passed} passed, {failed} failed, {passed + failed} checks")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
